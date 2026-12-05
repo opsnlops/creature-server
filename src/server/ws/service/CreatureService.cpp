@@ -694,7 +694,13 @@ std::string CreatureService::setActivityState(const std::vector<creatureId_t> &c
 
                 runtime.activity.state = creatures::runtime::toString(resolvedState);
                 if (resolvedState == creatures::runtime::ActivityState::Running) {
-                    runtime.activity.animationId = animationId;
+                    // A live stream runs with no animation; say so with null, not "",
+                    // which clients read as a real id (issue #273).
+                    if (animationId.empty()) {
+                        runtime.activity.animationId.reset();
+                    } else {
+                        runtime.activity.animationId = animationId;
+                    }
                     runtime.activity.sessionId = sid;
                 } else {
                     runtime.activity.animationId.reset();
