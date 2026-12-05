@@ -846,14 +846,23 @@ TEST_F(AudioCacheTest, ADotPrefixedRootInsideTheSoundLibraryIsFine) {
 TEST_F(AudioCacheTest, AnUnusableConfiguredRootFallsBackRatherThanLosingTheCache) {
     // A mistyped setting should cost the faster location, not caching
     // altogether: main.cpp turns a constructor throw into "no cache at all".
-    const auto unwritable = fs::temp_directory_path() / ("audio-cache-ro-" + std::to_string(::getpid()));
-    fs::create_directories(unwritable);
-    fs::permissions(unwritable, fs::perms::owner_read | fs::perms::owner_exec, fs::perm_options::replace);
+    //
+    // The unusable root is a path *through a regular file* rather than a
+    // directory with its write bit cleared. Both land on the same branch --
+    // the create_directories() inside ensureCacheDirectoryWritable() throws --
+    // but only this one is also unusable for uid 0, and CI runs the suite as
+    // root inside the build container (#279). Root ignores the write bit, so
+    // the cleared-permission form resolved the configured root successfully
+    // there and no fallback ever happened.
+    const auto blocker = fs::temp_directory_path() / ("audio-cache-ro-" + std::to_string(::getpid()));
+    fs::remove_all(blocker);
+    {
+        std::ofstream file(blocker);
+        ASSERT_TRUE(file.is_open()) << "could not create the file standing in for a mistyped cache root";
+    }
 
     std::unique_ptr<AudioCache> cache;
-    ASSERT_NO_THROW(cache = std::make_unique<AudioCache>(root_.string(), (unwritable / "nested").string()));
-
-    fs::permissions(unwritable, fs::perms::owner_all, fs::perm_options::replace);
+    ASSERT_NO_THROW(cache = std::make_unique<AudioCache>(root_.string(), (blocker / "nested").string()));
 
     ASSERT_NE(cache, nullptr);
     EXPECT_EQ(fs::path(cache->cacheDirectory()).parent_path().filename().string(), ".opus_cache")
@@ -869,7 +878,7 @@ TEST_F(AudioCacheTest, AnUnusableConfiguredRootFallsBackRatherThanLosingTheCache
     EXPECT_EQ(fs::path(cache->cacheDirectory()).parent_path(), root_ / ".opus_cache");
 
     std::error_code ec;
-    fs::remove_all(unwritable, ec);
+    fs::remove_all(blocker, ec);
 }
 
 } // namespace

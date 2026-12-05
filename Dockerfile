@@ -143,6 +143,24 @@ COPY VERSION.txt /build/creature-server/
 # — once the FetchContent sources are already populated.
 RUN cd /build/creature-server/build && cmake .. && ninja -j${NINJA_JOBS}
 
+# Run the suite. Until issue #279 the gtest target was compiled and never
+# executed, so a test that failed to *build* broke CI while a test that failed
+# to *assert* did not -- 251 lines of new tests in #277 reached production
+# having run only on a laptop.
+#
+# run_linux_tests.sh rather than ./creature-server-test directly: it carries
+# the exclude list for the mongoc FetchContent fixture tests (which fail on a
+# bare ctest and are not our code), and it picks up the non-gtest ctest entries
+# too -- neutral-framework-boundary, transport-route-manifest and the transport
+# contract harness self-test. The live uWebSockets gates stay out on their own,
+# behind CREATURE_RUN_UWS_LIVE_GATE.
+#
+# In the `build` stage, not `package`: it shares the compile's cache key, so it
+# re-runs exactly when the code it tests changes, and `package` inherits a tree
+# whose tests have passed. ~950 tests in tens of seconds against a 15-25 minute
+# package build.
+RUN cd /build/creature-server && ./run_linux_tests.sh build
+
 # CPack package export for Linux validation from a macOS host. This is a build
 # artifact stage, not a runtime image; production installs the resulting .deb.
 FROM build AS package
