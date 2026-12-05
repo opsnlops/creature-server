@@ -230,8 +230,14 @@ int main(const int argc, char **argv) {
     // Bring up the websocket outgoing queue
     creatures::websocketOutgoingMessages = std::make_shared<moodycamel::BlockingConcurrentQueue<std::string>>();
 
-    // Make a logger that goes to the console and websocket clients
-    const auto logger = creatures::makeLogger("main", spdlog::level::debug);
+    // Make a logger that goes to the console and websocket clients.
+    //
+    // The level has to be worked out from argv and the environment here, before
+    // the command line is parsed, because parsing logs as it goes -- and this
+    // used to be hardcoded to debug, which is how a two-hour journal window
+    // reached 63k lines and buried the shutdown crash in it (issue #278).
+    // parseCommandLine applies the fully resolved level, config file included.
+    const auto logger = creatures::makeLogger("main", creatures::CommandLine::earlyLogLevel(argc, argv));
 
     // Take over the default logger with our new one
     spdlog::set_default_logger(logger);
@@ -240,11 +246,14 @@ int main(const int argc, char **argv) {
     const auto commandLine = std::make_unique<creatures::CommandLine>();
     creatures::config = commandLine->parseCommandLine(argc, argv);
 
-    // Leave some version info to be found
+    // Leave some version info to be found. The library versions stay at debug
+    // -- they answer "which build is this?", which the package version already
+    // does -- but where the sounds are read from is configuration, and an
+    // info-level journal has to be able to answer that (issue #278).
     info("Creature Server version {}", version);
     debug("spdlog version {}.{}.{}", SPDLOG_VER_MAJOR, SPDLOG_VER_MINOR, SPDLOG_VER_PATCH);
     debug("fmt version {}", FMT_VERSION);
-    debug("Sound file location: {}", creatures::config->getSoundFileLocation());
+    info("Sound file location: {}", creatures::config->getSoundFileLocation());
     debug("uvgrtp version {}", uvgrtp::get_version());
     debug("opus version {}", opus_get_version_string());
 
@@ -260,7 +269,7 @@ int main(const int argc, char **argv) {
 
     // Fire up the Mongo client
     std::string mongoURI = creatures::config->getMongoURI();
-    debug("MongoDB URI: {}", creatures::mongo::redactUri(mongoURI));
+    info("MongoDB URI: {}", creatures::mongo::redactUri(mongoURI));
 
     // Start up the database
     mongocxx::instance instance{}; // Make sure the client is ready to go
@@ -672,6 +681,17 @@ int main(const int argc, char **argv) {
 
     info("starting shutdown process");
 
+    /*
+     * Every step below logs at info, both before and after.
+     *
+     * The server currently SEGVs during shutdown, and the whole diagnosis of
+     * that is which step the journal stops after -- which is no use if the
+     * sequence is only visible at debug. Half of these steps had no line at all
+     * and the rest said "Stopping X..." at info and "X stopped" at debug, so a
+     * normal journal could tell you a shutdown had begun and nothing else.
+     * Around eighteen lines, once per shutdown (issue #278).
+     */
+
     // Give connected clients a brief opportunity to observe the notice before
     // transport admission closes. A full second here consumed half of the
     // dead-Mongo shutdown budget without providing a delivery guarantee.
@@ -679,74 +699,93 @@ int main(const int argc, char **argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     // Tell the E131Server to stop
+    info("Stopping the E1.31 server...");
     creatures::e131Server->shutdown();
+    info("E1.31 server stopped");
 
     // Ask the cache sweep to stop early: an in-flight prune abandons itself
     // between entries, so this never adds to shutdown time.
     if (creatures::audioCacheMaintenance) {
+        info("Stopping the audio cache sweeper...");
         creatures::audioCacheMaintenance->shutdown();
+        info("Audio cache sweeper stopped");
     }
     if (creatures::adHocCacheMaintenance) {
+        info("Stopping the ad-hoc cache sweeper...");
         creatures::adHocCacheMaintenance->shutdown();
+        info("Ad-hoc cache sweeper stopped");
     }
 
     // Stop advertising before the listener goes away, so nothing discovers a
     // server that is on its way out.
 #if CREATURE_HAS_AVAHI
+    info("Withdrawing the mDNS records...");
     mdnsPublisher.stop();
+    info("mDNS records withdrawn");
 #endif
 
     // Stop transport admission and join its request workers before tearing down
     // the remaining Mongo users or any shared application service.
+    info("Stopping the web server...");
     webServer->shutdown();
+    info("Web server stopped");
 
     // Tell the watchdog to stop. Its in-flight Mongo health check is bounded by
     // the normalized URI deadlines and joins before the pool is destroyed.
+    info("Stopping the watchdog...");
     watchdog->shutdown();
     watchdog.reset();
+    info("Watchdog stopped");
 
     // Stop the job worker
     info("Stopping job worker...");
     creatures::jobWorker->shutdown();
     creatures::jobWorker->join();
-    debug("JobWorker stopped");
+    info("JobWorker stopped");
 
     // Loader jobs retain event-loop, session-manager, and RTP-server handles.
     // Join them before any of those services begin teardown.
     if (creatures::rtpAudioLoadExecutor) {
         info("Stopping RTP animation audio loader...");
         creatures::rtpAudioLoadExecutor->shutdown();
-        debug("RTP animation audio loader stopped");
+        info("RTP animation audio loader stopped");
     }
 
     // Join the sole local playback worker before closing the native device.
     if (creatures::localAudioPlaybackCoordinator) {
         info("Stopping local audio coordinator...");
         creatures::localAudioPlaybackCoordinator->shutdown();
-        debug("Local audio coordinator stopped");
+        info("Local audio coordinator stopped");
     }
     if (creatures::nativeAudioPlaybackService) {
         info("Stopping native audio output...");
         creatures::nativeAudioPlaybackService->shutdown();
         creatures::nativeAudioPlaybackService.reset();
-        debug("Native audio output stopped");
+        info("Native audio output stopped");
     }
 
     // Halt the event loop
+    info("Stopping the event loop...");
     creatures::eventLoop->shutdown();
     creatures::eventLoop->join();
+    info("Event loop stopped");
 
     // All request, job, watchdog, and event-loop work that can reach MongoDB
     // has stopped. Release the pool before the mongocxx instance leaves scope.
+    info("Releasing the MongoDB connection pool...");
     creatures::db.reset();
-    debug("MongoDB connection pool stopped");
+    info("MongoDB connection pool stopped");
 
     // Cleanup the RTP server
+    info("Stopping the RTP server...");
     creatures::rtpServer.reset(); // implicit cleanup
+    info("RTP server stopped");
 
+    info("Turning off the status lights...");
     creatures::gpioPins->serverOnline(false);
     creatures::statusLights->shutdown();
     creatures::statusLights->join();
+    info("Status lights stopped");
 
     std::cout << "Bye! 🖖🏻" << std::endl;
     std::exit(EXIT_SUCCESS);
