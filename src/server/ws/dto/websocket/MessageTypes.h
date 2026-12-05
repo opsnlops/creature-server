@@ -16,6 +16,7 @@ enum class MessageType {
     BoardSensorReport,
     MotorSensorReport,
     DynamixelSensorReport,
+    HostSensorReport,
     CacheInvalidation,
     PlaylistStatus,
     JobProgress,

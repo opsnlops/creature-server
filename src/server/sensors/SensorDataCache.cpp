@@ -53,6 +53,32 @@ void SensorDataCache::updateDynamixelData(creatureId_t creatureId, const std::st
     };
 }
 
+void SensorDataCache::updateHostSensorData(creatureId_t creatureId, const std::string &creatureName,
+                                           const std::vector<HostTemperatureReading> &temperatures,
+                                           const std::vector<PowerSensorReading> &powerReadings,
+                                           std::optional<bool> undervoltage) {
+    std::lock_guard<std::mutex> lock(cacheMutex_);
+
+    auto now = std::chrono::system_clock::now();
+
+    std::vector<PowerSensorReading> timestampedReadings;
+    timestampedReadings.reserve(powerReadings.size());
+    for (const auto &reading : powerReadings) {
+        PowerSensorReading timestamped = reading;
+        timestamped.lastUpdate = now;
+        timestampedReadings.push_back(timestamped);
+    }
+
+    hostSensorData_[creatureId] = {
+        .creatureId = creatureId,
+        .creatureName = creatureName,
+        .temperatures = temperatures,
+        .powerReadings = std::move(timestampedReadings),
+        .undervoltage = undervoltage,
+        .lastUpdate = now,
+    };
+}
+
 std::unordered_map<creatureId_t, CreatureSensorData> SensorDataCache::getAllSensorData() const {
     std::lock_guard<std::mutex> lock(cacheMutex_);
     return sensorData_;
@@ -61,6 +87,11 @@ std::unordered_map<creatureId_t, CreatureSensorData> SensorDataCache::getAllSens
 std::unordered_map<creatureId_t, CreatureDynamixelData> SensorDataCache::getAllDynamixelData() const {
     std::lock_guard<std::mutex> lock(cacheMutex_);
     return dynamixelData_;
+}
+
+std::unordered_map<creatureId_t, CreatureHostSensorData> SensorDataCache::getAllHostSensorData() const {
+    std::lock_guard<std::mutex> lock(cacheMutex_);
+    return hostSensorData_;
 }
 
 std::optional<CreatureSensorData> SensorDataCache::getSensorData(creatureId_t creatureId) const {
@@ -105,6 +136,16 @@ void SensorDataCache::removeStaleData(int timeoutSeconds) {
             dxlIt = dynamixelData_.erase(dxlIt);
         } else {
             ++dxlIt;
+        }
+    }
+
+    auto hostIt = hostSensorData_.begin();
+    while (hostIt != hostSensorData_.end()) {
+        auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - hostIt->second.lastUpdate);
+        if (elapsed.count() > timeoutSeconds) {
+            hostIt = hostSensorData_.erase(hostIt);
+        } else {
+            ++hostIt;
         }
     }
 }

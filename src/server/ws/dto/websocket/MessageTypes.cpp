@@ -28,6 +28,8 @@ std::string toString(MessageType type) {
         return "motor-sensor-report";
     case MessageType::DynamixelSensorReport:
         return "dynamixel-sensor-report";
+    case MessageType::HostSensorReport:
+        return "host-sensor-report";
     case MessageType::CacheInvalidation:
         return "cache-invalidation";
     case MessageType::PlaylistStatus:

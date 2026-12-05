@@ -700,6 +700,8 @@ add_executable(creature-server
 
         src/server/ws/messaging/DynamixelSensorReportHandler.h
         src/server/ws/messaging/DynamixelSensorReportHandler.cpp
+        src/server/ws/messaging/HostSensorReportHandler.h
+        src/server/ws/messaging/HostSensorReportHandler.cpp
 
         src/server/sensors/SensorDataCache.h
         src/server/sensors/SensorDataCache.cpp
@@ -1116,6 +1118,7 @@ add_executable(creature-server-test
         src/model/LogItem.cpp
         src/model/StreamFrame.cpp
         src/server/sensors/SensorReport.cpp
+        src/server/sensors/SensorDataCache.cpp
         src/model/VirtualStatusLights.cpp
         tests/api/SoundRequests_test.cpp
         tests/api/AnimationRequests_test.cpp

@@ -104,6 +104,21 @@ Result<DynamixelSensorReading> dynamixelReadingFromJson(const nlohmann::json &js
                                .lastUpdate = {}}};
 }
 
+Result<HostTemperatureReading> hostTemperatureFromJson(const nlohmann::json &json, std::string_view path) {
+    auto fields = json_codec::rejectUnknownFields(json, path, {"name", "temperature_f"});
+    auto name = json_codec::requiredString(json, path, "name", 128);
+    // Same range the board temperature accepts.
+    auto temperature = json_codec::requiredFiniteDouble(json, path, "temperature_f", -100.0, 300.0);
+    if (!fields.isSuccess())
+        return forwardError<HostTemperatureReading>(fields);
+    if (!name.isSuccess())
+        return forwardError<HostTemperatureReading>(name);
+    if (!temperature.isSuccess())
+        return forwardError<HostTemperatureReading>(temperature);
+    return Result<HostTemperatureReading>{
+        HostTemperatureReading{.name = name.getValue().value(), .temperatureF = temperature.getValue().value()}};
+}
+
 } // namespace
 
 Result<BoardSensorReport> boardSensorReportFromJson(const nlohmann::json &json, std::string_view path) {
@@ -186,6 +201,76 @@ Result<DynamixelSensorReport> dynamixelSensorReportFromJson(const nlohmann::json
     return Result<DynamixelSensorReport>{DynamixelSensorReport{.creatureId = creatureId.getValue().value(),
                                                                .creatureName = dynamixelCreatureName.value_or(""),
                                                                .readings = std::move(readings)}};
+}
+
+Result<HostSensorReport> hostSensorReportFromJson(const nlohmann::json &json, std::string_view path) {
+    // A new message with no legacy senders, so unlike the board report there
+    // is no creatureName to tolerate and both arrays are always present.
+    auto fields =
+        json_codec::rejectUnknownFields(json, path, {"creature_id", "temperatures", "power_reports", "undervoltage"});
+    auto creatureId = requiredCreatureId(json, path);
+    auto temperatures = json_codec::requiredArray(json, path, "temperatures", MAX_SENSOR_REPORT_READINGS);
+    auto powerReports = json_codec::requiredArray(json, path, "power_reports", MAX_SENSOR_REPORT_READINGS);
+    // Absent when the host has no rpi_volt sensor; kept absent rather than
+    // defaulted, because "no sensor" must not read as "voltage is fine".
+    auto undervoltage = json_codec::optionalBool(json, path, "undervoltage", true);
+    if (!fields.isSuccess())
+        return forwardError<HostSensorReport>(fields);
+    if (!creatureId.isSuccess())
+        return forwardError<HostSensorReport>(creatureId);
+    if (!temperatures.isSuccess())
+        return forwardError<HostSensorReport>(temperatures);
+    if (!powerReports.isSuccess())
+        return forwardError<HostSensorReport>(powerReports);
+    if (!undervoltage.isSuccess())
+        return forwardError<HostSensorReport>(undervoltage);
+
+    std::vector<HostTemperatureReading> temperatureReadings;
+    std::unordered_set<std::string> temperatureNames;
+    {
+        const auto &items = temperatures.getValue().value().get();
+        temperatureReadings.reserve(items.size());
+        for (std::size_t index = 0; index < items.size(); ++index) {
+            auto reading = hostTemperatureFromJson(items[index], fmt::format("{}.temperatures[{}]", path, index));
+            if (!reading.isSuccess()) {
+                return forwardError<HostSensorReport>(reading);
+            }
+            if (!temperatureNames.insert(reading.getValue()->name).second) {
+                return json_codec::invalid<HostSensorReport>(
+                    fmt::format("{}.temperatures contains duplicate name {}", path, reading.getValue()->name));
+            }
+            temperatureReadings.push_back(reading.getValue().value());
+        }
+    }
+
+    // Channel names are the only thing that tells one series from another in
+    // the cache and the metrics, so a host channel must have one.
+    std::vector<PowerSensorReading> powerReadings;
+    std::unordered_set<std::string> powerNames;
+    {
+        const auto &items = powerReports.getValue().value().get();
+        powerReadings.reserve(items.size());
+        for (std::size_t index = 0; index < items.size(); ++index) {
+            const auto readingPath = fmt::format("{}.power_reports[{}]", path, index);
+            auto reading = powerReadingFromJson(items[index], readingPath);
+            if (!reading.isSuccess()) {
+                return forwardError<HostSensorReport>(reading);
+            }
+            if (reading.getValue()->name.empty()) {
+                return json_codec::invalid<HostSensorReport>(fmt::format("{}.name is required", readingPath));
+            }
+            if (!powerNames.insert(reading.getValue()->name).second) {
+                return json_codec::invalid<HostSensorReport>(
+                    fmt::format("{}.power_reports contains duplicate name {}", path, reading.getValue()->name));
+            }
+            powerReadings.push_back(reading.getValue().value());
+        }
+    }
+
+    return Result<HostSensorReport>{HostSensorReport{.creatureId = creatureId.getValue().value(),
+                                                     .temperatures = std::move(temperatureReadings),
+                                                     .powerReadings = std::move(powerReadings),
+                                                     .undervoltage = undervoltage.getValue().value()}};
 }
 
 } // namespace creatures

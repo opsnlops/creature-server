@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,9 +27,23 @@ struct DynamixelSensorReport {
     std::vector<DynamixelSensorReading> readings;
 };
 
+/**
+ * "host-sensor-report": readings from the computer the controller runs on
+ * (issue #276). Which temperatures and power channels appear depends on the
+ * hardware, so nothing here assumes particular names or counts.
+ */
+struct HostSensorReport {
+    creatureId_t creatureId;
+    std::vector<HostTemperatureReading> temperatures;
+    std::vector<PowerSensorReading> powerReadings;
+    std::optional<bool> undervoltage;
+};
+
 Result<BoardSensorReport> boardSensorReportFromJson(const nlohmann::json &json,
                                                     std::string_view path = "board_sensor_report");
 Result<DynamixelSensorReport> dynamixelSensorReportFromJson(const nlohmann::json &json,
                                                             std::string_view path = "dynamixel_sensor_report");
+Result<HostSensorReport> hostSensorReportFromJson(const nlohmann::json &json,
+                                                  std::string_view path = "host_sensor_report");
 
 } // namespace creatures
