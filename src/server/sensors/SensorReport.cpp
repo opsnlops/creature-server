@@ -227,14 +227,21 @@ Result<DynamixelSensorReport> dynamixelSensorReportFromJson(const nlohmann::json
 }
 
 Result<HostSensorReport> hostSensorReportFromJson(const nlohmann::json &json, std::string_view path) {
-    // A new message with no legacy senders, so unlike the board report there
-    // is no creatureName to tolerate and every array is always present.
+    // A new message with no creatureName to tolerate, unlike the board report.
+    //
+    // The three arrays are optional-but-capped, exactly as the board report
+    // treats power_reports: an absent array means "this host has none of
+    // these", not "throw the report away". A host that reports no fans must
+    // still get its temperatures, its power channels and its undervoltage
+    // flag cached, because losing one array used to lose all of them and the
+    // entry then aged out of the cache entirely (#280). A present array that
+    // is not an array, or is over the cap, is still rejected.
     auto fields = json_codec::rejectUnknownFields(
         json, path, {"creature_id", "temperatures", "power_reports", "fans", "undervoltage"});
     auto creatureId = requiredCreatureId(json, path);
-    auto temperatures = json_codec::requiredArray(json, path, "temperatures", MAX_SENSOR_REPORT_READINGS);
-    auto powerReports = json_codec::requiredArray(json, path, "power_reports", MAX_SENSOR_REPORT_READINGS);
-    auto fans = json_codec::requiredArray(json, path, "fans", MAX_SENSOR_REPORT_READINGS);
+    auto temperatures = optionalArray(json, path, "temperatures", MAX_SENSOR_REPORT_READINGS);
+    auto powerReports = optionalArray(json, path, "power_reports", MAX_SENSOR_REPORT_READINGS);
+    auto fans = optionalArray(json, path, "fans", MAX_SENSOR_REPORT_READINGS);
     // Absent when the host has no rpi_volt sensor; kept absent rather than
     // defaulted, because "no sensor" must not read as "voltage is fine".
     auto undervoltage = json_codec::optionalBool(json, path, "undervoltage", true);
@@ -253,8 +260,9 @@ Result<HostSensorReport> hostSensorReportFromJson(const nlohmann::json &json, st
 
     std::vector<HostTemperatureReading> temperatureReadings;
     std::unordered_set<std::string> temperatureNames;
-    {
-        const auto &items = temperatures.getValue().value().get();
+    const auto temperatureValues = temperatures.getValue().value();
+    if (temperatureValues) {
+        const auto &items = temperatureValues->get();
         temperatureReadings.reserve(items.size());
         for (std::size_t index = 0; index < items.size(); ++index) {
             auto reading = hostTemperatureFromJson(items[index], fmt::format("{}.temperatures[{}]", path, index));
@@ -273,8 +281,9 @@ Result<HostSensorReport> hostSensorReportFromJson(const nlohmann::json &json, st
     // the cache and the metrics, so a host channel must have one.
     std::vector<PowerSensorReading> powerReadings;
     std::unordered_set<std::string> powerNames;
-    {
-        const auto &items = powerReports.getValue().value().get();
+    const auto powerReportValues = powerReports.getValue().value();
+    if (powerReportValues) {
+        const auto &items = powerReportValues->get();
         powerReadings.reserve(items.size());
         for (std::size_t index = 0; index < items.size(); ++index) {
             const auto readingPath = fmt::format("{}.power_reports[{}]", path, index);
@@ -295,8 +304,9 @@ Result<HostSensorReport> hostSensorReportFromJson(const nlohmann::json &json, st
 
     std::vector<HostFanReading> fanReadings;
     std::unordered_set<std::string> fanNames;
-    {
-        const auto &items = fans.getValue().value().get();
+    const auto fanValues = fans.getValue().value();
+    if (fanValues) {
+        const auto &items = fanValues->get();
         fanReadings.reserve(items.size());
         for (std::size_t index = 0; index < items.size(); ++index) {
             auto reading = hostFanFromJson(items[index], fmt::format("{}.fans[{}]", path, index));
