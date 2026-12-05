@@ -119,6 +119,29 @@ Result<HostTemperatureReading> hostTemperatureFromJson(const nlohmann::json &jso
         HostTemperatureReading{.name = name.getValue().value(), .temperatureF = temperature.getValue().value()}};
 }
 
+// The fastest fans a Pi can drive spin well under 20k rpm; anything past this
+// is a broken tachometer reading, not a fan.
+constexpr uint32_t MAX_HOST_FAN_RPM = 100000;
+
+Result<HostFanReading> hostFanFromJson(const nlohmann::json &json, std::string_view path) {
+    auto fields = json_codec::rejectUnknownFields(json, path, {"name", "rpm", "pwm_percent"});
+    auto name = json_codec::requiredString(json, path, "name", 128);
+    // Both optional: a fan with no tachometer has no rpm. Absent stays absent,
+    // because a missing rpm is not a stopped fan.
+    auto rpm = json_codec::optionalUnsigned<uint32_t>(json, path, "rpm", MAX_HOST_FAN_RPM, true);
+    auto pwmPercent = json_codec::optionalFiniteDouble(json, path, "pwm_percent", 0.0, 100.0, true);
+    if (!fields.isSuccess())
+        return forwardError<HostFanReading>(fields);
+    if (!name.isSuccess())
+        return forwardError<HostFanReading>(name);
+    if (!rpm.isSuccess())
+        return forwardError<HostFanReading>(rpm);
+    if (!pwmPercent.isSuccess())
+        return forwardError<HostFanReading>(pwmPercent);
+    return Result<HostFanReading>{HostFanReading{
+        .name = name.getValue().value(), .rpm = rpm.getValue().value(), .pwmPercent = pwmPercent.getValue().value()}};
+}
+
 } // namespace
 
 Result<BoardSensorReport> boardSensorReportFromJson(const nlohmann::json &json, std::string_view path) {
@@ -205,12 +228,13 @@ Result<DynamixelSensorReport> dynamixelSensorReportFromJson(const nlohmann::json
 
 Result<HostSensorReport> hostSensorReportFromJson(const nlohmann::json &json, std::string_view path) {
     // A new message with no legacy senders, so unlike the board report there
-    // is no creatureName to tolerate and both arrays are always present.
-    auto fields =
-        json_codec::rejectUnknownFields(json, path, {"creature_id", "temperatures", "power_reports", "undervoltage"});
+    // is no creatureName to tolerate and every array is always present.
+    auto fields = json_codec::rejectUnknownFields(
+        json, path, {"creature_id", "temperatures", "power_reports", "fans", "undervoltage"});
     auto creatureId = requiredCreatureId(json, path);
     auto temperatures = json_codec::requiredArray(json, path, "temperatures", MAX_SENSOR_REPORT_READINGS);
     auto powerReports = json_codec::requiredArray(json, path, "power_reports", MAX_SENSOR_REPORT_READINGS);
+    auto fans = json_codec::requiredArray(json, path, "fans", MAX_SENSOR_REPORT_READINGS);
     // Absent when the host has no rpi_volt sensor; kept absent rather than
     // defaulted, because "no sensor" must not read as "voltage is fine".
     auto undervoltage = json_codec::optionalBool(json, path, "undervoltage", true);
@@ -222,6 +246,8 @@ Result<HostSensorReport> hostSensorReportFromJson(const nlohmann::json &json, st
         return forwardError<HostSensorReport>(temperatures);
     if (!powerReports.isSuccess())
         return forwardError<HostSensorReport>(powerReports);
+    if (!fans.isSuccess())
+        return forwardError<HostSensorReport>(fans);
     if (!undervoltage.isSuccess())
         return forwardError<HostSensorReport>(undervoltage);
 
@@ -267,9 +293,28 @@ Result<HostSensorReport> hostSensorReportFromJson(const nlohmann::json &json, st
         }
     }
 
+    std::vector<HostFanReading> fanReadings;
+    std::unordered_set<std::string> fanNames;
+    {
+        const auto &items = fans.getValue().value().get();
+        fanReadings.reserve(items.size());
+        for (std::size_t index = 0; index < items.size(); ++index) {
+            auto reading = hostFanFromJson(items[index], fmt::format("{}.fans[{}]", path, index));
+            if (!reading.isSuccess()) {
+                return forwardError<HostSensorReport>(reading);
+            }
+            if (!fanNames.insert(reading.getValue()->name).second) {
+                return json_codec::invalid<HostSensorReport>(
+                    fmt::format("{}.fans contains duplicate name {}", path, reading.getValue()->name));
+            }
+            fanReadings.push_back(reading.getValue().value());
+        }
+    }
+
     return Result<HostSensorReport>{HostSensorReport{.creatureId = creatureId.getValue().value(),
                                                      .temperatures = std::move(temperatureReadings),
                                                      .powerReadings = std::move(powerReadings),
+                                                     .fans = std::move(fanReadings),
                                                      .undervoltage = undervoltage.getValue().value()}};
 }
 

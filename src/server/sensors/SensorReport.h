@@ -36,6 +36,7 @@ struct HostSensorReport {
     creatureId_t creatureId;
     std::vector<HostTemperatureReading> temperatures;
     std::vector<PowerSensorReading> powerReadings;
+    std::vector<HostFanReading> fans;
     std::optional<bool> undervoltage;
 };
 

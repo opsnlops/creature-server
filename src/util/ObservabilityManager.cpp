@@ -311,6 +311,12 @@ void ObservabilityManager::initializeMetricInstruments() {
         meter_->CreateDoubleGauge("creature_server_host_undervoltage",
                                   "1 when the controller's host computer reports undervoltage, 0 when not", "{bool}");
 
+    hostFanRpmGauge_ = meter_->CreateDoubleGauge(
+        "creature_server_host_fan_rpm", "Current speed of each fan on the controller's host computer", "{rpm}");
+
+    hostFanPwmGauge_ = meter_->CreateDoubleGauge(
+        "creature_server_host_fan_pwm", "Current drive level of each fan on the controller's host computer", "%");
+
     debug("All metric instruments initialized successfully");
 }
 
@@ -702,6 +708,19 @@ void ObservabilityManager::exportSensorMetrics(const std::shared_ptr<SensorDataC
             }
             if (hostPowerGauge_) {
                 hostPowerGauge_->Record(powerReading.power, sensorAttributes);
+            }
+        }
+
+        // Each reading only when the host sent it: a fan with no tachometer
+        // has no rpm, and recording 0 would show it as stopped.
+        for (const auto &fan : hostData.fans) {
+            std::unordered_map<std::string, std::string> fanAttributes = attributes;
+            fanAttributes["fan.name"] = fan.name;
+            if (hostFanRpmGauge_ && fan.rpm.has_value()) {
+                hostFanRpmGauge_->Record(static_cast<double>(*fan.rpm), fanAttributes);
+            }
+            if (hostFanPwmGauge_ && fan.pwmPercent.has_value()) {
+                hostFanPwmGauge_->Record(*fan.pwmPercent, fanAttributes);
             }
         }
     }

@@ -75,16 +75,20 @@ bool HostSensorReportHandler::processMessage(const nlohmann::json &payload, std:
                                           static_cast<int64_t>(report.temperatures.size()));
                 messageSpan->setAttribute("sensor.host_power_reading.count",
                                           static_cast<int64_t>(report.powerReadings.size()));
+                messageSpan->setAttribute("sensor.host_fan.count", static_cast<int64_t>(report.fans.size()));
                 if (report.undervoltage.has_value()) {
                     messageSpan->setAttribute("sensor.host_undervoltage", *report.undervoltage);
                 }
             }
             if (creatures::sensorDataCache) {
                 creatures::sensorDataCache->updateHostSensorData(report.creatureId, creatureName, report.temperatures,
-                                                                 report.powerReadings, report.undervoltage);
+                                                                 report.powerReadings, report.fans,
+                                                                 report.undervoltage);
             }
-            logger_->debug("Updated host sensor cache for creature {} ({}): {} temperatures, {} power readings",
-                           creatureName, report.creatureId, report.temperatures.size(), report.powerReadings.size());
+            logger_->debug(
+                "Updated host sensor cache for creature {} ({}): {} temperatures, {} power readings, {} fans",
+                creatureName, report.creatureId, report.temperatures.size(), report.powerReadings.size(),
+                report.fans.size());
             if (messageSpan) {
                 messageSpan->setSuccess();
             }

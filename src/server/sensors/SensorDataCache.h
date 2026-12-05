@@ -79,6 +79,16 @@ struct HostTemperatureReading {
 };
 
 /**
+ * One fan on the controller's host computer ("cpu" for the Pi 5 / CM5 fan
+ * connector). Both readings are optional: a fan with no tachometer has no rpm.
+ */
+struct HostFanReading {
+    std::string name;
+    std::optional<uint32_t> rpm;
+    std::optional<double> pwmPercent; // Drive level, 0-100
+};
+
+/**
  * Readings from the computer a creature's controller runs on (issue #276).
  *
  * Kept apart from CreatureSensorData, which is the controller board inside the
@@ -90,6 +100,7 @@ struct CreatureHostSensorData {
     std::string creatureName;
     std::vector<HostTemperatureReading> temperatures;
     std::vector<PowerSensorReading> powerReadings;
+    std::vector<HostFanReading> fans;
     // Absent when the host has no rpi_volt sensor; "no reading" is not "fine".
     std::optional<bool> undervoltage;
     std::chrono::system_clock::time_point lastUpdate;
@@ -129,7 +140,8 @@ class SensorDataCache {
      */
     void updateHostSensorData(creatureId_t creatureId, const std::string &creatureName,
                               const std::vector<HostTemperatureReading> &temperatures,
-                              const std::vector<PowerSensorReading> &powerReadings, std::optional<bool> undervoltage);
+                              const std::vector<PowerSensorReading> &powerReadings,
+                              const std::vector<HostFanReading> &fans, std::optional<bool> undervoltage);
 
     /**
      * Get current sensor data for all creatures

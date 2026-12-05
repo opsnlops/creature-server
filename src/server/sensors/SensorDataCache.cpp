@@ -56,7 +56,7 @@ void SensorDataCache::updateDynamixelData(creatureId_t creatureId, const std::st
 void SensorDataCache::updateHostSensorData(creatureId_t creatureId, const std::string &creatureName,
                                            const std::vector<HostTemperatureReading> &temperatures,
                                            const std::vector<PowerSensorReading> &powerReadings,
-                                           std::optional<bool> undervoltage) {
+                                           const std::vector<HostFanReading> &fans, std::optional<bool> undervoltage) {
     std::lock_guard<std::mutex> lock(cacheMutex_);
 
     auto now = std::chrono::system_clock::now();
@@ -74,6 +74,7 @@ void SensorDataCache::updateHostSensorData(creatureId_t creatureId, const std::s
         .creatureName = creatureName,
         .temperatures = temperatures,
         .powerReadings = std::move(timestampedReadings),
+        .fans = fans,
         .undervoltage = undervoltage,
         .lastUpdate = now,
     };

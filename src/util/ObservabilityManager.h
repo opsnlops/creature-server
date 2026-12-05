@@ -233,6 +233,8 @@ class ObservabilityManager {
     opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Gauge<double>> hostCurrentGauge_;
     opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Gauge<double>> hostPowerGauge_;
     opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Gauge<double>> hostUndervoltageGauge_;
+    opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Gauge<double>> hostFanRpmGauge_;
+    opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Gauge<double>> hostFanPwmGauge_;
 
     bool initialized_;
 
