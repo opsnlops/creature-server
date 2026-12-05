@@ -8,6 +8,7 @@
 #include <iostream>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -29,6 +30,7 @@
 #include "server/namespace-stuffs.h"
 #include "server/voice/ElevenLabsModels.h"
 #include "util/environment.h"
+#include "util/loggingUtils.h"
 
 /*
  * This is using argparse:
@@ -70,7 +72,43 @@ ConfigFileChoice findConfigFileArgument(int argc, char **argv) {
     return choice;
 }
 
+/**
+ * Find a `--name value` or `--name=value` option in argv, before argparse runs.
+ *
+ * The last occurrence wins, matching how argparse itself treats a repeated
+ * option.
+ */
+std::optional<std::string> findStringArgument(int argc, char **argv, const std::string &name) {
+    std::optional<std::string> found;
+    const std::string equalsForm = name + "=";
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg{argv[i]};
+        if (arg == name && i + 1 < argc)
+            found = argv[i + 1];
+        else if (arg.rfind(equalsForm, 0) == 0)
+            found = arg.substr(equalsForm.size());
+    }
+    return found;
+}
+
 } // namespace
+
+spdlog::level::level_enum CommandLine::earlyLogLevel(int argc, char **argv) {
+
+    // Deliberately silent: there is no logger yet, and this runs before
+    // parse_args -- so anything written here would land in the output of
+    // --help, which help2man turns into the shipped manual page. A bad name
+    // falls through to the default and is reported by parseCommandLine.
+    if (const auto fromArgv = findStringArgument(argc, argv, "--log-level"))
+        if (const auto level = logLevelFromName(*fromArgv))
+            return *level;
+
+    if (environmentSet(LOG_LEVEL_ENV))
+        if (const auto level = logLevelFromName(std::getenv(LOG_LEVEL_ENV)))
+            return *level;
+
+    return logLevelFromName(DEFAULT_LOG_LEVEL).value_or(spdlog::level::info);
+}
 
 std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **argv) {
 
@@ -272,6 +310,19 @@ std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **ar
         .nargs(1);
 
     auto &oneShots = program.add_mutually_exclusive_group();
+    program.add_argument("--log-level")
+        .help(fmt::format("how much to log: {}. Defaults to {}; this used to be hardcoded to debug, which buried "
+                          "the lines that mattered",
+                          logLevelNames(), DEFAULT_LOG_LEVEL))
+        .default_value(environmentToString(LOG_LEVEL_ENV, configFile.stringOr("log_level", DEFAULT_LOG_LEVEL)))
+        .nargs(1);
+
+    program.add_argument("--websocket-log-level")
+        .help("how much to feed the Console's Server Log view, if that should differ from --log-level. Same levels; "
+              "follows --log-level when unset")
+        .default_value(environmentToString(WEBSOCKET_LOG_LEVEL_ENV, configFile.stringOr("websocket_log_level", "")))
+        .nargs(1);
+
     oneShots.add_argument("--list-sound-devices")
         .help("list available sound devices and exit")
         .default_value(false)
@@ -350,9 +401,51 @@ std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **ar
         std::exit(0);
     }
 
+    // The log level goes first, so everything below is logged at the level the
+    // operator actually asked for. earlyLogLevel() has already applied the argv
+    // and environment layers to main()'s bootstrap logger; this is the full
+    // three-layer resolution, so it also picks up the config file (issue #278).
+    const auto requestedLogLevel = program.get<std::string>("--log-level");
+    const auto logLevel = logLevelFromName(requestedLogLevel);
+    if (!logLevel) {
+        critical("log level must be one of {}, but got '{}' (from --log-level, the config file's log_level, {}, or "
+                 "the built-in default)",
+                 logLevelNames(), requestedLogLevel, LOG_LEVEL_ENV);
+        std::exit(1);
+    }
+
+    // Unset means follow the console level. Having to name it twice to keep the
+    // Console and the journal in step would be a trap.
+    const auto requestedWebsocketLogLevel = program.get<std::string>("--websocket-log-level");
+    auto websocketLogLevel = *logLevel;
+    if (!requestedWebsocketLogLevel.empty()) {
+        const auto parsed = logLevelFromName(requestedWebsocketLogLevel);
+        if (!parsed) {
+            critical("websocket log level must be one of {}, but got '{}' (from --websocket-log-level, the config "
+                     "file's websocket_log_level, or {})",
+                     logLevelNames(), requestedWebsocketLogLevel, WEBSOCKET_LOG_LEVEL_ENV);
+            std::exit(1);
+        }
+        websocketLogLevel = *parsed;
+    }
+
+    config->setLogLevel(*logLevel);
+    config->setWebsocketLogLevel(websocketLogLevel);
+    applyLogLevels(*logLevel, websocketLogLevel);
+
     // Safe to log now: --help and the device listings have already exited.
     if (!configFileSource.empty()) {
         info("reading configuration from {}", configFileSource);
+    }
+
+    // At info, because "what was this process actually configured with?" is the
+    // first question any log tells you, and it has to be answerable without
+    // having had the foresight to turn debug on beforehand.
+    if (websocketLogLevel == *logLevel) {
+        info("logging at {}", logLevelName(*logLevel));
+    } else {
+        info("logging at {}, feeding the Console's Server Log at {}", logLevelName(*logLevel),
+             logLevelName(websocketLogLevel));
     }
 
     debug("Parsing the command line options");
@@ -369,8 +462,8 @@ std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **ar
     }
     config->setHttpMaxConnections(static_cast<uint32_t>(httpMaxConnections));
     config->setHttpMaxConnectionsPerPeer(static_cast<uint32_t>(httpMaxConnectionsPerPeer));
-    debug("HTTP connection admission configured with {} total and {} per peer", httpMaxConnections,
-          httpMaxConnectionsPerPeer);
+    info("HTTP connection admission configured with {} total and {} per peer", httpMaxConnections,
+         httpMaxConnectionsPerPeer);
 
     // The always-on workshop host defaults to RTP. Travel mode is the explicit
     // single-Pi deployment and always owns its ALSA output locally.
@@ -403,10 +496,10 @@ std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **ar
 
     if (travelMode || explicitLocalAudio || (!explicitRtpAudio && configuredAudioMode == "local")) {
         config->setAudioMode(Configuration::AudioMode::Local);
-        debug("using local audio playback");
+        info("using local audio playback");
     } else {
         config->setAudioMode(Configuration::AudioMode::RTP);
-        debug("using RTP audio streaming");
+        info("using RTP audio streaming");
     }
 
     auto rtpAudioLoadWorkers = program.get<int>("--rtp-audio-load-workers");
@@ -433,8 +526,8 @@ std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **ar
         std::exit(1);
     }
     config->setRtpAudioLoadQueueCapacity(static_cast<uint32_t>(rtpAudioLoadQueueCapacity));
-    debug("RTP audio loader configured with {} workers and {} queued jobs", rtpAudioLoadWorkers,
-          rtpAudioLoadQueueCapacity);
+    info("RTP audio loader configured with {} workers and {} queued jobs", rtpAudioLoadWorkers,
+         rtpAudioLoadQueueCapacity);
 
     // Animation delay for audio sync compensation
     auto animationDelayMs = program.get<int>("--animation-delay-ms");
@@ -444,7 +537,7 @@ std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **ar
     }
     config->setAnimationDelayMs(static_cast<uint32_t>(animationDelayMs));
     if (animationDelayMs > 0) {
-        debug("animation playback will be delayed by {}ms for audio sync", animationDelayMs);
+        info("animation playback will be delayed by {}ms for audio sync", animationDelayMs);
     }
 
     auto streamingTimeoutFrames = program.get<int>("--streaming-timeout-frames");
@@ -453,7 +546,7 @@ std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **ar
         std::exit(1);
     }
     config->setStreamingTimeoutFrames(static_cast<uint32_t>(streamingTimeoutFrames));
-    debug("streaming timeout set to {} frames (~{}ms)", streamingTimeoutFrames, streamingTimeoutFrames);
+    info("streaming timeout set to {} frames (~{}ms)", streamingTimeoutFrames, streamingTimeoutFrames);
 
     auto adHocTtlHours = program.get<int>("--adhoc-animation-ttl-hours");
     if (adHocTtlHours <= 0) {
@@ -461,7 +554,7 @@ std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **ar
         std::exit(1);
     }
     config->setAdHocAnimationTtlHours(static_cast<uint32_t>(adHocTtlHours));
-    debug("ad-hoc animation TTL set to {} hours", adHocTtlHours);
+    info("ad-hoc animation TTL set to {} hours", adHocTtlHours);
 
     // Set the GPIO usage
     auto useGPIO = program.get<bool>("-g");
@@ -554,7 +647,7 @@ std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **ar
     auto audioCacheDir = program.get<std::string>("--audio-cache-dir");
     config->setAudioCacheDir(audioCacheDir);
     if (audioCacheDir.empty()) {
-        debug("audio cache location: default (inside the sounds location)");
+        info("audio cache location: default (inside the sounds location)");
     } else {
         info("audio cache location set to {}", audioCacheDir);
     }
@@ -570,7 +663,7 @@ std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **ar
     info("ad-hoc working files location set to {}", adHocCacheDir);
 
     auto voiceApiKey = program.get<std::string>("-v");
-    debug("voice API key configured: {}", !voiceApiKey.empty());
+    info("voice API key configured: {}", !voiceApiKey.empty());
     if (!voiceApiKey.empty()) {
         config->setVoiceApiKey(voiceApiKey);
     }
@@ -583,7 +676,7 @@ std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **ar
     }
 
     auto honeycombApiKey = program.get<std::string>("-h");
-    debug("Honeycomb API key configured: {}", !honeycombApiKey.empty());
+    info("Honeycomb API key configured: {}", !honeycombApiKey.empty());
     if (!honeycombApiKey.empty()) {
         config->setHoneycombApiKey(honeycombApiKey);
     }
@@ -611,7 +704,7 @@ std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **ar
         std::exit(1);
     }
     config->setLipSyncEngine(lipSyncEngine);
-    debug("set lip sync engine to {}", lipSyncEngine);
+    info("lip sync engine set to {}", lipSyncEngine);
 
     auto expressiveVoiceModel = program.get<std::string>("--expressive-voice-model");
     if (expressiveVoiceModel.empty()) {
@@ -632,7 +725,7 @@ std::shared_ptr<Configuration> CommandLine::parseCommandLine(int argc, char **ar
              expressiveVoiceModel);
     }
     config->setExpressiveVoiceModel(expressiveVoiceModel);
-    debug("set expressive voice model to {}", expressiveVoiceModel);
+    info("expressive voice model set to {}", expressiveVoiceModel);
 
     auto adHocVoiceModel = program.get<std::string>("--adhoc-voice-model");
     if (adHocVoiceModel.empty()) {

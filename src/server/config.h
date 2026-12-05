@@ -151,6 +151,15 @@
 #define ADHOC_ANIMATION_TTL_HOURS_ENV "ADHOC_ANIMATION_TTL_HOURS"
 #define DEFAULT_ADHOC_ANIMATION_TTL_HOURS 12
 
+// Logging. Used to be hardcoded to debug, which buried the lines that mattered
+// under a steady-state heartbeat -- about 63k journal lines in two hours
+// (issue #278). WEBSOCKET_LOG_LEVEL filters the CreatureLogSink feeding the
+// Console's Server Log view and follows LOG_LEVEL when it is unset, so the
+// Console can be asked for debug while journald stays at info.
+#define LOG_LEVEL_ENV "LOG_LEVEL"
+#define DEFAULT_LOG_LEVEL "info"
+#define WEBSOCKET_LOG_LEVEL_ENV "WEBSOCKET_LOG_LEVEL"
+
 #define HONEYCOMB_API_KEY_ENV "HONEYCOMB_API_KEY"
 #define DEFAULT_HONEYCOMB_API_KEY ""
 

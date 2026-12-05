@@ -6,6 +6,7 @@
 #include "creature/thread/ThreadName.h"
 #include "server/database.h"
 #include "util/StoppableThread.h"
+#include "util/loggingUtils.h"
 
 #include "Watchdog.h"
 
@@ -14,8 +15,12 @@ namespace creatures {
 using creatures::Database;
 
 Watchdog::Watchdog(const std::shared_ptr<Database> &db_) : db(db_) {
-    logger = spdlog::stdout_color_mt("watchdog");
-    logger->set_level(spdlog::level::debug);
+    // makeLogger rather than stdout_color_mt, and no set_level: this used to
+    // pin itself to debug, which no --log-level could then turn down, and it
+    // was the one logger in the server whose lines never reached the Console's
+    // Server Log view. Built after the command line is parsed, so it picks up
+    // the operator's levels on its own (issue #278).
+    logger = makeLogger("watchdog");
 
     logger->info("Watchdog created");
 }

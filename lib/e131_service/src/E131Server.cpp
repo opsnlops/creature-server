@@ -21,9 +21,14 @@ namespace creatures::e131 {
 
 void E131Server::init(uint16_t _networkDevice, std::string _version, bool _localOnly) {
 
-    // Get our logger going
+    // Get our logger going.
+    //
+    // No set_level: this used to pin itself to info, so --log-level could
+    // neither turn it up nor turn it down. stdout_color_mt goes through
+    // spdlog's registry, which hands a new logger the process-wide level the
+    // server configured while parsing its command line -- and this runs well
+    // after that (issue #278).
     logger = spdlog::stdout_color_mt("E131Server");
-    logger->set_level(spdlog::level::info);
 
     this->networkDevice = _networkDevice;
     logger->debug("using network device {}", this->networkDevice);

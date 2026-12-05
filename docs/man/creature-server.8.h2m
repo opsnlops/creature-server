@@ -16,6 +16,8 @@ below. The options are listed in
 and may also be supplied through the configuration file or the environment,
 as described in
 .BR CONFIGURATION .
+How much it says, and where, is covered in
+.BR LOGGING .
 
 [SERVICE]
 Two units ship with the package, for the two deployments of the same binary.
@@ -74,6 +76,59 @@ described under
 which systemd reads as root before dropping privileges, so it can be mode 0600
 and owned by root even though the service itself does not run as root.
 
+[LOGGING]
+The server logs to standard output, which under systemd means the journal:
+.PP
+.nf
+.RS
+journalctl \-u creature-server \-f
+.RE
+.fi
+.PP
+.B \-\-log-level
+takes
+.BR trace ,
+.BR debug ,
+.BR info ,
+.BR warn ,
+.B error
+or
+.BR critical ,
+and defaults to
+.BR info .
+It was hardcoded to
+.B debug
+before version 3.52.3, which filled the journal with roughly 63,000 lines
+every two hours \(em the sensor cache alone logs a line per creature every
+second or two \(em and buried the lines worth reading during an outage. Turn it
+up for an afternoon of debugging and turn it back down.
+.PP
+Like every other setting it can come from the configuration file
+.RB ( log_level ),
+the environment
+.RB ( LOG_LEVEL )
+or the command line, in that order of increasing precedence. Because the logger
+has to exist before the command line can be parsed, a level given on the
+command line or in the environment applies to the whole of startup, while one
+given only in the configuration file takes effect a few lines into it.
+.PP
+The server also feeds its log to connected Creature Console clients, which show
+it in their Server Log view.
+.B \-\-websocket-log-level
+filters that feed separately and follows
+.B \-\-log-level
+when it is not given, so the Console can be shown
+.B debug
+while the journal stays at
+.BR info ,
+or the reverse:
+.PP
+.nf
+.RS
+creature-server \-\-log-level info \-\-websocket-log-level debug
+.RE
+.fi
+
 [FILES]
 .TP
 .I /etc/creature/server.json
@@ -86,7 +141,10 @@ Environment file read by both systemd units. This is where
 .B VOICE_API_KEY
 and
 .B HONEYCOMB_API_KEY
-go. Mode 0600, owned by root.
+go, and where
+.B LOG_LEVEL
+can be set for a quick change without editing the configuration file. Mode
+0600, owned by root.
 .TP
 .I /usr/lib/systemd/system/creature-server.service
 The mainstage service unit. See

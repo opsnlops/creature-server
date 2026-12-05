@@ -26,6 +26,25 @@
 #HONEYCOMB_API_KEY=
 
 # ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+# One of trace, debug, info, warn, error or critical. This was hardcoded to
+# debug until 3.52.3, which filled the journal with about 63k lines every two
+# hours -- the sensor cache alone logs one line per creature every second or two
+# -- and buried the lines that mattered during an outage (issue #278).
+#
+# Not a secret, so the mainstage box is better off setting log_level in
+# /etc/creature/server.json. This is here for a quick change without touching
+# the config file, and for the travel rig, which has no config file.
+#   journalctl -u creature-server -f     to watch the result
+#LOG_LEVEL=info
+
+# What the Creature Console's Server Log view is fed, if that should differ.
+# Follows LOG_LEVEL when unset. Set this to debug to read debug in the Console
+# while the journal stays quiet.
+#WEBSOCKET_LOG_LEVEL=
+
+# ---------------------------------------------------------------------------
 # Travel rig only
 # ---------------------------------------------------------------------------
 # creature-server-travel.service bakes its settings into the unit as flags and
