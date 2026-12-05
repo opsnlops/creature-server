@@ -834,10 +834,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             # as the default, so a builder with those exported would bake a
             # live secret into the package. MONGO_URI would pin one host's
             # database into it. Scrub all three.
+            #
+            # LOG_LEVEL and WEBSOCKET_LOG_LEVEL are scrubbed for two reasons:
+            # they would print as --log-level's documented default, and a
+            # builder with LOG_LEVEL=trace exported would have the parser's own
+            # trace output land in the page, since --help is just stdout
+            # (issue #278).
             COMMAND ${CMAKE_COMMAND} -E env
                         --unset=VOICE_API_KEY
                         --unset=HONEYCOMB_API_KEY
                         --unset=MONGO_URI
+                        --unset=LOG_LEVEL
+                        --unset=WEBSOCKET_LOG_LEVEL
                     ${HELP2MAN_EXECUTABLE}
                         --section=8
                         --no-info
@@ -997,6 +1005,7 @@ add_executable(creature-server-test
         tests/util/SetAttributeOverload_test.cpp
         tests/util/AudioCache_test.cpp
         tests/util/Environment_test.cpp
+        tests/util/LogLevel_test.cpp
         tests/util/Slugify_test.cpp
         tests/util/UuidValidation_test.cpp
         tests/server/ws/CreatureActivityMessage_test.cpp
@@ -1162,6 +1171,7 @@ add_executable(creature-server-test
         src/util/uuidUtils.cpp
         src/util/Result.cpp
         src/util/environment.cpp
+        src/util/loggingUtils.cpp
         tests/server/FakeObservabilityManager.cpp
         tests/server/FakeDatabase.cpp
         tests/server/FakeSpans.cpp

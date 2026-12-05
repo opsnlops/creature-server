@@ -34,7 +34,18 @@
     "wedged (issue #271). /var/cache is the FHS home for data the server can",
     "always regenerate. The server creates the subdirectories itself and a",
     "periodic sweep bounds them; the value here matches the compiled-in default",
-    "and is spelled out so it is visible to whoever reads this file next."
+    "and is spelled out so it is visible to whoever reads this file next.",
+    "",
+    "log_level is one of trace, debug, info, warn, error or critical. It used to",
+    "be hardcoded to debug, which put about 63k lines in a two-hour journal --",
+    "one per creature every second or two from the sensor cache -- and buried",
+    "the lines that mattered during an outage (issue #278). info is the right",
+    "setting for a running show; turn it up for an afternoon of debugging and",
+    "turn it back down.",
+    "",
+    "websocket_log_level filters what the Creature Console Server Log view sees",
+    "and follows log_level when it is absent. Set it to debug to read debug in",
+    "the Console while the journal stays at info."
   ],
 
   "mongodb_uri": "mongodb://127.0.0.1/?serverSelectionTimeoutMS=2000",
@@ -53,5 +64,7 @@
 
   "expressive_voice_model": "eleven_v4",
 
-  "adhoc_voice_model": "eleven_v4_turbo"
+  "adhoc_voice_model": "eleven_v4_turbo",
+
+  "log_level": "info"
 }
