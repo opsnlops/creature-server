@@ -277,9 +277,12 @@ TEST(HostSensorReportJson, FanReadingsAreEachOptional) {
 TEST(HostSensorReportJson, RejectsBadFanReadings) {
     const auto valid = carrierHostReport();
 
-    auto missingFans = valid;
-    missingFans.erase("fans");
-    EXPECT_FALSE(hostSensorReportFromJson(missingFans).isSuccess()) << "fans is always present";
+    // An absent "fans" is no longer a rejection; see
+    // HostSensorReportJson.AbsentArraysDegradeToEmpty. A present-but-broken
+    // one still is.
+    auto notAnArray = valid;
+    notAnArray["fans"] = "cpu";
+    EXPECT_FALSE(hostSensorReportFromJson(notAnArray).isSuccess());
 
     auto fractionalRpm = valid;
     fractionalRpm["fans"][0]["rpm"] = 2850.5;
@@ -348,6 +351,89 @@ TEST(HostSensorReportJson, AbsentUndervoltageStaysAbsent) {
     EXPECT_FALSE(nullParsed.getValue()->undervoltage.has_value());
 }
 
+TEST(HostSensorReportJson, AbsentArraysDegradeToEmpty) {
+    // #280: a host that omitted one array lost the whole report, so its
+    // temperatures, every power channel and its undervoltage flag went with
+    // it, and the cache entry then aged out. An absent array means "none of
+    // these", and everything else in the report must survive.
+    auto noFans = carrierHostReport();
+    noFans.erase("fans");
+    const auto noFansParsed = hostSensorReportFromJson(noFans);
+    ASSERT_TRUE(noFansParsed.isSuccess()) << noFansParsed.getError()->getMessage();
+    EXPECT_TRUE(noFansParsed.getValue()->fans.empty());
+    EXPECT_EQ(noFansParsed.getValue()->temperatures.size(), 3) << "a missing fan list must not cost temperatures";
+    EXPECT_EQ(noFansParsed.getValue()->powerReadings.size(), 4) << "a missing fan list must not cost power channels";
+    ASSERT_TRUE(noFansParsed.getValue()->undervoltage.has_value()) << "a missing fan list must not cost undervoltage";
+    EXPECT_FALSE(*noFansParsed.getValue()->undervoltage);
+
+    auto noTemperatures = carrierHostReport();
+    noTemperatures.erase("temperatures");
+    const auto noTemperaturesParsed = hostSensorReportFromJson(noTemperatures);
+    ASSERT_TRUE(noTemperaturesParsed.isSuccess()) << noTemperaturesParsed.getError()->getMessage();
+    EXPECT_TRUE(noTemperaturesParsed.getValue()->temperatures.empty());
+    EXPECT_EQ(noTemperaturesParsed.getValue()->powerReadings.size(), 4);
+    EXPECT_EQ(noTemperaturesParsed.getValue()->fans.size(), 1);
+
+    auto noPower = carrierHostReport();
+    noPower.erase("power_reports");
+    const auto noPowerParsed = hostSensorReportFromJson(noPower);
+    ASSERT_TRUE(noPowerParsed.isSuccess()) << noPowerParsed.getError()->getMessage();
+    EXPECT_TRUE(noPowerParsed.getValue()->powerReadings.empty());
+    EXPECT_EQ(noPowerParsed.getValue()->temperatures.size(), 3);
+    EXPECT_EQ(noPowerParsed.getValue()->fans.size(), 1);
+
+    // All three gone at once: still a usable report, because undervoltage
+    // alone is worth caching.
+    const auto bare = hostSensorReportFromJson({{"creature_id", CREATURE_ID}, {"undervoltage", true}});
+    ASSERT_TRUE(bare.isSuccess()) << bare.getError()->getMessage();
+    EXPECT_EQ(bare.getValue()->creatureId, CREATURE_ID);
+    EXPECT_TRUE(bare.getValue()->temperatures.empty());
+    EXPECT_TRUE(bare.getValue()->powerReadings.empty());
+    EXPECT_TRUE(bare.getValue()->fans.empty());
+    EXPECT_TRUE(bare.getValue()->undervoltage.value_or(false));
+
+    // A sender that spells "none" as JSON null, the way the board report
+    // already tolerates it.
+    auto nulls = carrierHostReport();
+    nulls["temperatures"] = nullptr;
+    nulls["power_reports"] = nullptr;
+    nulls["fans"] = nullptr;
+    const auto nullsParsed = hostSensorReportFromJson(nulls);
+    ASSERT_TRUE(nullsParsed.isSuccess()) << nullsParsed.getError()->getMessage();
+    EXPECT_TRUE(nullsParsed.getValue()->temperatures.empty());
+    EXPECT_TRUE(nullsParsed.getValue()->powerReadings.empty());
+    EXPECT_TRUE(nullsParsed.getValue()->fans.empty());
+}
+
+TEST(HostSensorReportJson, OptionalArraysAreStillValidatedWhenPresent) {
+    // Optional is about absence only. Anything present that is not a
+    // well-formed array is still a rejection, so a sender that garbles a
+    // field does not quietly report zero fans.
+    for (const auto *key : {"temperatures", "power_reports", "fans"}) {
+        for (const auto &notAnArray :
+             {nlohmann::json("cpu"), nlohmann::json(3), nlohmann::json(true), nlohmann::json::object()}) {
+            auto report = carrierHostReport();
+            report[key] = notAnArray;
+            EXPECT_FALSE(hostSensorReportFromJson(report).isSuccess())
+                << key << " = " << notAnArray.dump() << " must be rejected";
+        }
+    }
+
+    // The cap still applies to an optional array.
+    auto tooManyFans = carrierHostReport();
+    tooManyFans["fans"] = nlohmann::json::array();
+    for (std::size_t index = 0; index <= MAX_SENSOR_REPORT_READINGS; ++index) {
+        tooManyFans["fans"].push_back({{"name", "fan" + std::to_string(index)}, {"rpm", 1000}});
+    }
+    EXPECT_FALSE(hostSensorReportFromJson(tooManyFans).isSuccess());
+
+    // And an absent array does not excuse a bad element in one that is there.
+    auto badElement = carrierHostReport();
+    badElement.erase("fans");
+    badElement["temperatures"][0]["temperature_f"] = 1000.0;
+    EXPECT_FALSE(hostSensorReportFromJson(badElement).isSuccess());
+}
+
 TEST(HostSensorReportJson, RejectsContractDrift) {
     const auto valid = carrierHostReport();
     ASSERT_TRUE(hostSensorReportFromJson(valid).isSuccess());
@@ -367,14 +453,6 @@ TEST(HostSensorReportJson, RejectsContractDrift) {
     auto unknownPowerField = valid;
     unknownPowerField["power_reports"][0]["extra"] = true;
     EXPECT_FALSE(hostSensorReportFromJson(unknownPowerField).isSuccess());
-
-    auto missingTemperatures = valid;
-    missingTemperatures.erase("temperatures");
-    EXPECT_FALSE(hostSensorReportFromJson(missingTemperatures).isSuccess());
-
-    auto missingPower = valid;
-    missingPower.erase("power_reports");
-    EXPECT_FALSE(hostSensorReportFromJson(missingPower).isSuccess());
 
     auto textUndervoltage = valid;
     textUndervoltage["undervoltage"] = "false";
