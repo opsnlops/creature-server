@@ -291,6 +291,32 @@ void ObservabilityManager::initializeMetricInstruments() {
         meter_->CreateDoubleGauge("creature_server_dynamixel_online",
                                   "1 when the Dynamixel servo answered on the bus, 0 when it did not", "{bool}");
 
+    // Host (controller computer) gauges, keyed by creature and sensor.name
+    hostTemperatureGauge_ =
+        meter_->CreateDoubleGauge("creature_server_host_temperature",
+                                  "Current temperature for each sensor on the controller's host computer", "[degF]");
+
+    hostVoltageGauge_ =
+        meter_->CreateDoubleGauge("creature_server_host_voltage",
+                                  "Current voltage for each power channel on the controller's host computer", "V");
+
+    hostCurrentGauge_ =
+        meter_->CreateDoubleGauge("creature_server_host_current",
+                                  "Current amperage for each power channel on the controller's host computer", "A");
+
+    hostPowerGauge_ = meter_->CreateDoubleGauge(
+        "creature_server_host_power", "Current power for each power channel on the controller's host computer", "W");
+
+    hostUndervoltageGauge_ =
+        meter_->CreateDoubleGauge("creature_server_host_undervoltage",
+                                  "1 when the controller's host computer reports undervoltage, 0 when not", "{bool}");
+
+    hostFanRpmGauge_ = meter_->CreateDoubleGauge(
+        "creature_server_host_fan_rpm", "Current speed of each fan on the controller's host computer", "{rpm}");
+
+    hostFanPwmGauge_ = meter_->CreateDoubleGauge(
+        "creature_server_host_fan_pwm", "Current drive level of each fan on the controller's host computer", "%");
+
     debug("All metric instruments initialized successfully");
 }
 
@@ -647,6 +673,60 @@ void ObservabilityManager::exportSensorMetrics(const std::shared_ptr<SensorDataC
 
     if (!allDynamixelData.empty()) {
         debug("Exported Dynamixel metrics for {} creatures to OTel", allDynamixelData.size());
+    }
+
+    // Export host (controller computer) readings from their own cache slot
+    auto allHostData = sensorDataCache->getAllHostSensorData();
+
+    for (const auto &[creatureId, hostData] : allHostData) {
+        std::unordered_map<std::string, std::string> attributes;
+        attributes["creature.id"] = creatureId;
+        attributes["creature.name"] = hostData.creatureName;
+
+        // Only when the host has the sensor. Recording 0 for a host without
+        // one would claim its voltage is fine when nobody measured it.
+        if (hostUndervoltageGauge_ && hostData.undervoltage.has_value()) {
+            hostUndervoltageGauge_->Record(*hostData.undervoltage ? 1.0 : 0.0, attributes);
+        }
+
+        for (const auto &temperature : hostData.temperatures) {
+            std::unordered_map<std::string, std::string> sensorAttributes = attributes;
+            sensorAttributes["sensor.name"] = temperature.name;
+            if (hostTemperatureGauge_) {
+                hostTemperatureGauge_->Record(temperature.temperatureF, sensorAttributes);
+            }
+        }
+
+        for (const auto &powerReading : hostData.powerReadings) {
+            std::unordered_map<std::string, std::string> sensorAttributes = attributes;
+            sensorAttributes["sensor.name"] = powerReading.name;
+            if (hostVoltageGauge_) {
+                hostVoltageGauge_->Record(powerReading.voltage, sensorAttributes);
+            }
+            if (hostCurrentGauge_) {
+                hostCurrentGauge_->Record(powerReading.current, sensorAttributes);
+            }
+            if (hostPowerGauge_) {
+                hostPowerGauge_->Record(powerReading.power, sensorAttributes);
+            }
+        }
+
+        // Each reading only when the host sent it: a fan with no tachometer
+        // has no rpm, and recording 0 would show it as stopped.
+        for (const auto &fan : hostData.fans) {
+            std::unordered_map<std::string, std::string> fanAttributes = attributes;
+            fanAttributes["fan.name"] = fan.name;
+            if (hostFanRpmGauge_ && fan.rpm.has_value()) {
+                hostFanRpmGauge_->Record(static_cast<double>(*fan.rpm), fanAttributes);
+            }
+            if (hostFanPwmGauge_ && fan.pwmPercent.has_value()) {
+                hostFanPwmGauge_->Record(*fan.pwmPercent, fanAttributes);
+            }
+        }
+    }
+
+    if (!allHostData.empty()) {
+        debug("Exported host sensor metrics for {} creatures to OTel", allHostData.size());
     }
 }
 

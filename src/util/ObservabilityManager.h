@@ -225,6 +225,17 @@ class ObservabilityManager {
     // offline or the controller stopped reporting at all (issue #229).
     opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Gauge<double>> dynamixelOnlineGauge_;
 
+    // Host (controller computer) gauges, issue #276. Separate metric names
+    // from the board's sensor gauges: the host's channel names come from its
+    // device tree and could collide with a board channel's sensor.name.
+    opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Gauge<double>> hostTemperatureGauge_;
+    opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Gauge<double>> hostVoltageGauge_;
+    opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Gauge<double>> hostCurrentGauge_;
+    opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Gauge<double>> hostPowerGauge_;
+    opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Gauge<double>> hostUndervoltageGauge_;
+    opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Gauge<double>> hostFanRpmGauge_;
+    opentelemetry::nostd::unique_ptr<opentelemetry::metrics::Gauge<double>> hostFanPwmGauge_;
+
     bool initialized_;
 
     /**

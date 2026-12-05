@@ -8,6 +8,7 @@
 #include "util/ObservabilityManager.h"
 
 #include "DynamixelSensorReportHandler.h"
+#include "HostSensorReportHandler.h"
 #include "MessageProcessor.h"
 #include "NoticeMessageHandler.h"
 #include "SensorReportHandler.h"
@@ -41,6 +42,10 @@ MessageProcessor::MessageProcessor(std::shared_ptr<spdlog::logger> logger) : log
     handlers[toString(MessageType::DynamixelSensorReport)] =
         std::make_unique<creatures::ws::DynamixelSensorReportHandler>(logger_);
     logger_->debug("added the handler for {}", toString(MessageType::DynamixelSensorReport));
+
+    handlers[toString(MessageType::HostSensorReport)] =
+        std::make_unique<creatures::ws::HostSensorReportHandler>(logger_);
+    logger_->debug("added the handler for {}", toString(MessageType::HostSensorReport));
 
     // Log how many we have total
     logger_->info("{} message handler{} registered", handlers.size(), handlers.size() != 1 ? "s" : "");

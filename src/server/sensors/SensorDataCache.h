@@ -69,6 +69,44 @@ struct CreatureDynamixelData {
 };
 
 /**
+ * One temperature from the computer the controller runs on (the CM5 carrier,
+ * or a plain Pi). Names come from the host ("cpu", "rp1", "board", ...) and
+ * vary by hardware, so they are display strings, not an enum.
+ */
+struct HostTemperatureReading {
+    std::string name;
+    double temperatureF; // Temperature in Fahrenheit
+};
+
+/**
+ * One fan on the controller's host computer ("cpu" for the Pi 5 / CM5 fan
+ * connector). Both readings are optional: a fan with no tachometer has no rpm.
+ */
+struct HostFanReading {
+    std::string name;
+    std::optional<uint32_t> rpm;
+    std::optional<double> pwmPercent; // Drive level, 0-100
+};
+
+/**
+ * Readings from the computer a creature's controller runs on (issue #276).
+ *
+ * Kept apart from CreatureSensorData, which is the controller board inside the
+ * creature: the two come from different hardware at different cadences, and a
+ * host report must never overwrite the board's temperature or power readings.
+ */
+struct CreatureHostSensorData {
+    creatureId_t creatureId;
+    std::string creatureName;
+    std::vector<HostTemperatureReading> temperatures;
+    std::vector<PowerSensorReading> powerReadings;
+    std::vector<HostFanReading> fans;
+    // Absent when the host has no rpi_volt sensor; "no reading" is not "fine".
+    std::optional<bool> undervoltage;
+    std::chrono::system_clock::time_point lastUpdate;
+};
+
+/**
  * Cache for storing current sensor data from all creatures
  * Thread-safe cache that stores the latest sensor readings from each creature
  */
@@ -97,6 +135,15 @@ class SensorDataCache {
                              const std::vector<DynamixelSensorReading> &dynamixelReadings);
 
     /**
+     * Update host (controller computer) readings for a specific creature.
+     * Has its own slot, so it never touches updateSensorData's board readings.
+     */
+    void updateHostSensorData(creatureId_t creatureId, const std::string &creatureName,
+                              const std::vector<HostTemperatureReading> &temperatures,
+                              const std::vector<PowerSensorReading> &powerReadings,
+                              const std::vector<HostFanReading> &fans, std::optional<bool> undervoltage);
+
+    /**
      * Get current sensor data for all creatures
      * @return Map of creature ID to sensor data
      */
@@ -107,6 +154,11 @@ class SensorDataCache {
      * @return Map of creature ID to Dynamixel data
      */
     std::unordered_map<creatureId_t, CreatureDynamixelData> getAllDynamixelData() const;
+
+    /**
+     * Get current host (controller computer) readings for all creatures
+     */
+    std::unordered_map<creatureId_t, CreatureHostSensorData> getAllHostSensorData() const;
 
     /**
      * Get sensor data for a specific creature
@@ -132,6 +184,7 @@ class SensorDataCache {
     mutable std::mutex cacheMutex_;
     std::unordered_map<creatureId_t, CreatureSensorData> sensorData_;
     std::unordered_map<creatureId_t, CreatureDynamixelData> dynamixelData_;
+    std::unordered_map<creatureId_t, CreatureHostSensorData> hostSensorData_;
 };
 
 } // namespace creatures
