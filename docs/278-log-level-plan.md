@@ -94,6 +94,43 @@ Checked, with the 2026-12-05 incident as the test case:
   It is a steady-state heartbeat, which is exactly what the default level is
   meant to exclude.
 
+## Why precedence is tested with a subprocess
+
+The parser and the sink propagation are unit-testable and are covered in
+`tests/util/LogLevel_test.cpp`. The *resolution* is not. It lives in
+`CommandLine::parseCommandLine`, which reads argv, reads the environment, reads
+a file from disk and calls `std::exit` on bad input — none of it reachable from
+the gtest binary, which does not even link `CommandLine.cpp`. A unit test that
+recomposed the same `environmentToString(ENV, configFile.stringOr(...))`
+expression by hand would keep passing while the production line drifted
+underneath it, which is worse than no test.
+
+So `tests/transport/log_level_precedence_test.py` drives the real binary, as
+the transport gates already do. It reads the resolved level back off the
+`logging at <level>` line, and forces an early exit with a network device that
+cannot exist, so the process dies inside the parser — after the level is
+resolved and logged, before MongoDB, audio or the filesystem. Each invocation
+is a fraction of a second; the whole gate is about three.
+
+Three things that caught me writing it, all worth keeping in mind if it is ever
+extended:
+
+- **`logging at <level>` is itself an `info` line,** so it is invisible at
+  `warn` and above. Every case therefore uses levels at or below `info`.
+- **An ambient `/etc/creature/server.json` would silently invalidate the
+  "no source given" case,** which would then be measuring that file rather than
+  the built-in default. Every case injects an empty `--config` unless it
+  supplies its own; a nonexistent path cannot stand in, because an explicitly
+  given `--config` must exist by design.
+- **Asserting a nonzero exit proves nothing here,** because the absent network
+  device makes every invocation exit nonzero. The rejection cases assert
+  instead that startup never reached the network device, which only holds if
+  the bad level stopped it where it was found.
+
+The gate was checked against a deliberate break: removing only the environment
+layer from `--log-level` fails exactly the two checks that depend on it, and
+nothing else.
+
 ## Files
 
 | File | Change |
@@ -108,4 +145,5 @@ Checked, with the 2026-12-05 incident as the test case:
 | `scripts/debian/default` | document `LOG_LEVEL` and `WEBSOCKET_LOG_LEVEL` |
 | `scripts/debian/server.json` | document `log_level` |
 | `docs/man/creature-server.8.h2m` | a LOGGING section; OPTIONS is generated from `--help` |
-| `tests/` | level parsing and precedence |
+| `tests/util/LogLevel_test.cpp` | level parsing, aliases, rejection, sink and logger propagation |
+| `tests/transport/log_level_precedence_test.py` | three-layer precedence, against the real binary |

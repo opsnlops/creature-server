@@ -931,6 +931,28 @@ if(Python3_Interpreter_FOUND AND EXISTS ${CMAKE_SOURCE_DIR}/tests/transport/tran
             --self-test
     )
 endif()
+
+# The log level resolves config file < environment < command line, and that
+# layering lives in CommandLine::parseCommandLine -- which reads argv, reads the
+# environment, reads a file and calls std::exit. None of it is reachable from
+# the gtest binary, and a unit test that recomposed the same expression by hand
+# would keep passing while the production line drifted. So this one drives the
+# real binary (issue #278).
+#
+# Unlike the live gates below it needs no server and no network: it runs
+# creature-server with a network device that cannot exist, which makes it exit
+# inside the parser, after the level has been resolved and logged but before it
+# reaches MongoDB or audio. Each invocation is a fraction of a second.
+if(Python3_Interpreter_FOUND
+        AND TARGET creature-server
+        AND EXISTS ${CMAKE_SOURCE_DIR}/tests/transport/log_level_precedence_test.py)
+    add_test(
+        NAME log-level-precedence
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tests/transport/log_level_precedence_test.py
+            --server $<TARGET_FILE:creature-server>
+    )
+endif()
 if(CREATURE_RUN_UWS_LIVE_GATE)
     if(NOT Python3_Interpreter_FOUND)
         message(FATAL_ERROR "CREATURE_RUN_UWS_LIVE_GATE requires Python 3")
