@@ -3,6 +3,8 @@
 #include <optional>
 #include <string>
 
+#include <spdlog/spdlog.h>
+
 #include "server/config.h"
 
 namespace creatures {
@@ -137,6 +139,18 @@ class Configuration {
     /** @return TTL (in hours) for ad-hoc animations */
     uint32_t getAdHocAnimationTtlHours() const;
 
+    /** @return The level the console (and so journald) logs at */
+    spdlog::level::level_enum getLogLevel() const;
+
+    /**
+     * @return The level the Console's Server Log view is fed at
+     *
+     * Separate from getLogLevel() so the Console can be asked for debug while
+     * journald stays at info, or the reverse. Follows getLogLevel() unless it
+     * was set explicitly (issue #278).
+     */
+    spdlog::level::level_enum getWebsocketLogLevel() const;
+
     /** @return Number of frames to wait before declaring streaming stopped */
     uint32_t getStreamingTimeoutFrames() const;
 
@@ -224,6 +238,12 @@ class Configuration {
 
     /** @param _ttlHours TTL (hours) for ad-hoc animations */
     void setAdHocAnimationTtlHours(uint32_t _ttlHours);
+
+    /** @param _logLevel The level the console (and so journald) logs at */
+    void setLogLevel(spdlog::level::level_enum _logLevel);
+
+    /** @param _websocketLogLevel The level the Console's Server Log view is fed at */
+    void setWebsocketLogLevel(spdlog::level::level_enum _websocketLogLevel);
 
     /** @param _timeoutFrames Number of frames to wait before declaring streaming stopped */
     void setStreamingTimeoutFrames(uint32_t _timeoutFrames);
@@ -326,6 +346,16 @@ class Configuration {
 
     /** TTL (hours) for ad-hoc animations (default 12h) */
     uint32_t adHocAnimationTtlHours = DEFAULT_ADHOC_ANIMATION_TTL_HOURS;
+
+    // Logging configuration (issue #278). The real defaults live in
+    // DEFAULT_LOG_LEVEL and are resolved by CommandLine; info here only covers
+    // a Configuration nobody parsed into, which is to say the tests.
+
+    /** The level the console (and so journald) logs at */
+    spdlog::level::level_enum logLevel = spdlog::level::info;
+
+    /** The level the Console's Server Log view is fed at */
+    spdlog::level::level_enum websocketLogLevel = spdlog::level::info;
 
     /** Timeout (frames) after the last stream frame before marking streaming stopped */
     uint32_t streamingTimeoutFrames = DEFAULT_STREAMING_TIMEOUT_FRAMES;

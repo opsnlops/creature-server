@@ -146,6 +146,16 @@ uint32_t Configuration::getAdHocAnimationTtlHours() const { return this->adHocAn
 
 void Configuration::setAdHocAnimationTtlHours(const uint32_t _ttlHours) { this->adHocAnimationTtlHours = _ttlHours; }
 
+spdlog::level::level_enum Configuration::getLogLevel() const { return this->logLevel; }
+
+void Configuration::setLogLevel(const spdlog::level::level_enum _logLevel) { this->logLevel = _logLevel; }
+
+spdlog::level::level_enum Configuration::getWebsocketLogLevel() const { return this->websocketLogLevel; }
+
+void Configuration::setWebsocketLogLevel(const spdlog::level::level_enum _websocketLogLevel) {
+    this->websocketLogLevel = _websocketLogLevel;
+}
+
 uint32_t Configuration::getStreamingTimeoutFrames() const { return this->streamingTimeoutFrames; }
 
 void Configuration::setStreamingTimeoutFrames(const uint32_t _timeoutFrames) {

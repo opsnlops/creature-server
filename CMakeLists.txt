@@ -834,10 +834,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             # as the default, so a builder with those exported would bake a
             # live secret into the package. MONGO_URI would pin one host's
             # database into it. Scrub all three.
+            #
+            # LOG_LEVEL and WEBSOCKET_LOG_LEVEL are scrubbed for two reasons:
+            # they would print as --log-level's documented default, and a
+            # builder with LOG_LEVEL=trace exported would have the parser's own
+            # trace output land in the page, since --help is just stdout
+            # (issue #278).
             COMMAND ${CMAKE_COMMAND} -E env
                         --unset=VOICE_API_KEY
                         --unset=HONEYCOMB_API_KEY
                         --unset=MONGO_URI
+                        --unset=LOG_LEVEL
+                        --unset=WEBSOCKET_LOG_LEVEL
                     ${HELP2MAN_EXECUTABLE}
                         --section=8
                         --no-info
@@ -923,6 +931,28 @@ if(Python3_Interpreter_FOUND AND EXISTS ${CMAKE_SOURCE_DIR}/tests/transport/tran
             --self-test
     )
 endif()
+
+# The log level resolves config file < environment < command line, and that
+# layering lives in CommandLine::parseCommandLine -- which reads argv, reads the
+# environment, reads a file and calls std::exit. None of it is reachable from
+# the gtest binary, and a unit test that recomposed the same expression by hand
+# would keep passing while the production line drifted. So this one drives the
+# real binary (issue #278).
+#
+# Unlike the live gates below it needs no server and no network: it runs
+# creature-server with a network device that cannot exist, which makes it exit
+# inside the parser, after the level has been resolved and logged but before it
+# reaches MongoDB or audio. Each invocation is a fraction of a second.
+if(Python3_Interpreter_FOUND
+        AND TARGET creature-server
+        AND EXISTS ${CMAKE_SOURCE_DIR}/tests/transport/log_level_precedence_test.py)
+    add_test(
+        NAME log-level-precedence
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tests/transport/log_level_precedence_test.py
+            --server $<TARGET_FILE:creature-server>
+    )
+endif()
 if(CREATURE_RUN_UWS_LIVE_GATE)
     if(NOT Python3_Interpreter_FOUND)
         message(FATAL_ERROR "CREATURE_RUN_UWS_LIVE_GATE requires Python 3")
@@ -997,6 +1027,7 @@ add_executable(creature-server-test
         tests/util/SetAttributeOverload_test.cpp
         tests/util/AudioCache_test.cpp
         tests/util/Environment_test.cpp
+        tests/util/LogLevel_test.cpp
         tests/util/Slugify_test.cpp
         tests/util/UuidValidation_test.cpp
         tests/server/ws/CreatureActivityMessage_test.cpp
@@ -1162,6 +1193,7 @@ add_executable(creature-server-test
         src/util/uuidUtils.cpp
         src/util/Result.cpp
         src/util/environment.cpp
+        src/util/loggingUtils.cpp
         tests/server/FakeObservabilityManager.cpp
         tests/server/FakeDatabase.cpp
         tests/server/FakeSpans.cpp
