@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "server/sensors/SensorDataCache.h"
 #include "server/sensors/SensorReport.h"
 
 namespace creatures {
@@ -195,6 +196,256 @@ TEST(SensorReportJson, StillRejectsGenuinelyUnknownFields) {
     reading["onlien"] = true; // plausible typo
     EXPECT_FALSE(
         dynamixelSensorReportFromJson({{"creature_id", CREATURE_ID}, {"dynamixel_motors", {reading}}}).isSuccess());
+}
+
+// --- issue #276: host-sensor-report ---
+
+namespace {
+
+// The rev B CM5 carrier report, verbatim from the issue.
+nlohmann::json carrierHostReport() {
+    return nlohmann::json::parse(R"({
+        "creature_id": "123e4567-e89b-12d3-a456-426614174000",
+        "temperatures": [
+            {"name": "cpu",   "temperature_f": 112.37},
+            {"name": "rp1",   "temperature_f": 131.85},
+            {"name": "board", "temperature_f": 91.06}
+        ],
+        "power_reports": [
+            {"name": "Board In",  "voltage": 24.01,  "current": 0.157, "power": 3.772},
+            {"name": "CM5 5V",    "voltage": 5.122,  "current": 0.593, "power": 3.039},
+            {"name": "Character", "voltage": 0.0,    "current": 0.0,   "power": 0.007},
+            {"name": "PoE",       "voltage": 24.034, "current": 0.128, "power": 3.084}
+        ],
+        "fans": [
+            {"name": "cpu", "rpm": 2850, "pwm_percent": 40.0}
+        ],
+        "undervoltage": false
+    })");
+}
+
+} // namespace
+
+TEST(HostSensorReportJson, ParsesTheCarrierReport) {
+    const auto parsed = hostSensorReportFromJson(carrierHostReport());
+    ASSERT_TRUE(parsed.isSuccess()) << parsed.getError()->getMessage();
+    const auto report = parsed.getValue().value();
+    EXPECT_EQ(report.creatureId, CREATURE_ID);
+    ASSERT_EQ(report.temperatures.size(), 3);
+    EXPECT_EQ(report.temperatures[1].name, "rp1");
+    EXPECT_DOUBLE_EQ(report.temperatures[1].temperatureF, 131.85);
+    ASSERT_EQ(report.powerReadings.size(), 4);
+    EXPECT_EQ(report.powerReadings[1].name, "CM5 5V");
+    EXPECT_DOUBLE_EQ(report.powerReadings[1].current, 0.593);
+    ASSERT_EQ(report.fans.size(), 1);
+    EXPECT_EQ(report.fans[0].name, "cpu");
+    EXPECT_EQ(report.fans[0].rpm, std::optional<uint32_t>{2850});
+    EXPECT_EQ(report.fans[0].pwmPercent, std::optional<double>{40.0});
+    ASSERT_TRUE(report.undervoltage.has_value());
+    EXPECT_FALSE(*report.undervoltage);
+}
+
+TEST(HostSensorReportJson, FanReadingsAreEachOptional) {
+    // A fan with no tachometer: drive level only. Its rpm must stay absent,
+    // because a missing rpm is not a stopped fan.
+    auto noTach = carrierHostReport();
+    noTach["fans"] = {{{"name", "cpu"}, {"pwm_percent", 75.0}}};
+    const auto noTachParsed = hostSensorReportFromJson(noTach);
+    ASSERT_TRUE(noTachParsed.isSuccess()) << noTachParsed.getError()->getMessage();
+    const auto noTachFans = noTachParsed.getValue()->fans;
+    ASSERT_EQ(noTachFans.size(), 1);
+    EXPECT_FALSE(noTachFans[0].rpm.has_value());
+    EXPECT_EQ(noTachFans[0].pwmPercent, std::optional<double>{75.0});
+
+    auto nameOnly = carrierHostReport();
+    nameOnly["fans"] = {{{"name", "cpu"}, {"rpm", nullptr}, {"pwm_percent", nullptr}}};
+    const auto nameOnlyParsed = hostSensorReportFromJson(nameOnly);
+    ASSERT_TRUE(nameOnlyParsed.isSuccess()) << nameOnlyParsed.getError()->getMessage();
+    const auto nameOnlyFans = nameOnlyParsed.getValue()->fans;
+    ASSERT_EQ(nameOnlyFans.size(), 1);
+    EXPECT_FALSE(nameOnlyFans[0].rpm.has_value());
+    EXPECT_FALSE(nameOnlyFans[0].pwmPercent.has_value());
+
+    // A host with no fan sends an empty array.
+    auto noFan = carrierHostReport();
+    noFan["fans"] = nlohmann::json::array();
+    const auto noFanParsed = hostSensorReportFromJson(noFan);
+    ASSERT_TRUE(noFanParsed.isSuccess()) << noFanParsed.getError()->getMessage();
+    EXPECT_TRUE(noFanParsed.getValue()->fans.empty());
+}
+
+TEST(HostSensorReportJson, RejectsBadFanReadings) {
+    const auto valid = carrierHostReport();
+
+    auto missingFans = valid;
+    missingFans.erase("fans");
+    EXPECT_FALSE(hostSensorReportFromJson(missingFans).isSuccess()) << "fans is always present";
+
+    auto fractionalRpm = valid;
+    fractionalRpm["fans"][0]["rpm"] = 2850.5;
+    EXPECT_FALSE(hostSensorReportFromJson(fractionalRpm).isSuccess());
+
+    auto negativeRpm = valid;
+    negativeRpm["fans"][0]["rpm"] = -1;
+    EXPECT_FALSE(hostSensorReportFromJson(negativeRpm).isSuccess());
+
+    auto overdriven = valid;
+    overdriven["fans"][0]["pwm_percent"] = 100.5;
+    EXPECT_FALSE(hostSensorReportFromJson(overdriven).isSuccess());
+
+    auto unknownField = valid;
+    unknownField["fans"][0]["duty"] = 0.4;
+    EXPECT_FALSE(hostSensorReportFromJson(unknownField).isSuccess());
+
+    auto unnamed = valid;
+    unnamed["fans"][0].erase("name");
+    EXPECT_FALSE(hostSensorReportFromJson(unnamed).isSuccess());
+
+    auto duplicate = valid;
+    duplicate["fans"].push_back(valid["fans"][0]);
+    EXPECT_FALSE(hostSensorReportFromJson(duplicate).isSuccess());
+}
+
+TEST(HostSensorReportJson, AcceptsTheSmallerHostsFromTheIssue) {
+    // Plain Pi 5: no carrier, so no power channels at all.
+    auto pi5 = carrierHostReport();
+    pi5["temperatures"].erase(2);
+    pi5["power_reports"] = nlohmann::json::array();
+    const auto pi5Parsed = hostSensorReportFromJson(pi5);
+    ASSERT_TRUE(pi5Parsed.isSuccess()) << pi5Parsed.getError()->getMessage();
+    EXPECT_EQ(pi5Parsed.getValue()->temperatures.size(), 2);
+    EXPECT_TRUE(pi5Parsed.getValue()->powerReadings.empty());
+
+    // Pi 4: cpu temperature and undervoltage only.
+    const auto pi4 = hostSensorReportFromJson({{"creature_id", CREATURE_ID},
+                                               {"temperatures", {{{"name", "cpu"}, {"temperature_f", 120.0}}}},
+                                               {"power_reports", nlohmann::json::array()},
+                                               {"fans", nlohmann::json::array()},
+                                               {"undervoltage", true}});
+    ASSERT_TRUE(pi4.isSuccess()) << pi4.getError()->getMessage();
+    EXPECT_TRUE(pi4.getValue()->undervoltage.value_or(false));
+
+    // Rev C carrier: more channels, with names nobody has seen yet.
+    auto revC = carrierHostReport();
+    revC["power_reports"].push_back({{"name", "Aux 12V"}, {"voltage", 12.0}, {"current", 0.2}, {"power", 2.4}});
+    const auto revCParsed = hostSensorReportFromJson(revC);
+    ASSERT_TRUE(revCParsed.isSuccess()) << revCParsed.getError()->getMessage();
+    EXPECT_EQ(revCParsed.getValue()->powerReadings.size(), 5);
+}
+
+TEST(HostSensorReportJson, AbsentUndervoltageStaysAbsent) {
+    // A host with no rpi_volt sensor omits it. That must not become "false",
+    // which would claim a voltage nobody measured is fine.
+    auto report = carrierHostReport();
+    report.erase("undervoltage");
+    const auto parsed = hostSensorReportFromJson(report);
+    ASSERT_TRUE(parsed.isSuccess()) << parsed.getError()->getMessage();
+    EXPECT_FALSE(parsed.getValue()->undervoltage.has_value());
+
+    report["undervoltage"] = nullptr;
+    const auto nullParsed = hostSensorReportFromJson(report);
+    ASSERT_TRUE(nullParsed.isSuccess()) << nullParsed.getError()->getMessage();
+    EXPECT_FALSE(nullParsed.getValue()->undervoltage.has_value());
+}
+
+TEST(HostSensorReportJson, RejectsContractDrift) {
+    const auto valid = carrierHostReport();
+    ASSERT_TRUE(hostSensorReportFromJson(valid).isSuccess());
+
+    auto badId = valid;
+    badId["creature_id"] = "not-a-uuid";
+    EXPECT_FALSE(hostSensorReportFromJson(badId).isSuccess());
+
+    auto unknownTop = valid;
+    unknownTop["board_temperature"] = 70.0; // a board field sent to the host command
+    EXPECT_FALSE(hostSensorReportFromJson(unknownTop).isSuccess());
+
+    auto unknownTemperatureField = valid;
+    unknownTemperatureField["temperatures"][0]["temperature_c"] = 44.0;
+    EXPECT_FALSE(hostSensorReportFromJson(unknownTemperatureField).isSuccess());
+
+    auto unknownPowerField = valid;
+    unknownPowerField["power_reports"][0]["extra"] = true;
+    EXPECT_FALSE(hostSensorReportFromJson(unknownPowerField).isSuccess());
+
+    auto missingTemperatures = valid;
+    missingTemperatures.erase("temperatures");
+    EXPECT_FALSE(hostSensorReportFromJson(missingTemperatures).isSuccess());
+
+    auto missingPower = valid;
+    missingPower.erase("power_reports");
+    EXPECT_FALSE(hostSensorReportFromJson(missingPower).isSuccess());
+
+    auto textUndervoltage = valid;
+    textUndervoltage["undervoltage"] = "false";
+    EXPECT_FALSE(hostSensorReportFromJson(textUndervoltage).isSuccess());
+
+    auto missingTemperature = valid;
+    missingTemperature["temperatures"][0].erase("temperature_f");
+    EXPECT_FALSE(hostSensorReportFromJson(missingTemperature).isSuccess());
+
+    auto hotTemperature = valid;
+    hotTemperature["temperatures"][0]["temperature_f"] = 1000.0;
+    EXPECT_FALSE(hostSensorReportFromJson(hotTemperature).isSuccess());
+
+    auto unnamedTemperature = valid;
+    unnamedTemperature["temperatures"][0]["name"] = "";
+    EXPECT_FALSE(hostSensorReportFromJson(unnamedTemperature).isSuccess());
+
+    auto unnamedChannel = valid;
+    unnamedChannel["power_reports"][0].erase("name");
+    EXPECT_FALSE(hostSensorReportFromJson(unnamedChannel).isSuccess());
+
+    auto duplicateTemperature = valid;
+    duplicateTemperature["temperatures"].push_back(valid["temperatures"][0]);
+    EXPECT_FALSE(hostSensorReportFromJson(duplicateTemperature).isSuccess());
+
+    auto duplicateChannel = valid;
+    duplicateChannel["power_reports"].push_back(valid["power_reports"][0]);
+    EXPECT_FALSE(hostSensorReportFromJson(duplicateChannel).isSuccess());
+
+    auto tooManyTemperatures = valid;
+    tooManyTemperatures["temperatures"] = nlohmann::json::array();
+    for (std::size_t index = 0; index <= MAX_SENSOR_REPORT_READINGS; ++index) {
+        tooManyTemperatures["temperatures"].push_back(
+            {{"name", "t" + std::to_string(index)}, {"temperature_f", 100.0}});
+    }
+    EXPECT_FALSE(hostSensorReportFromJson(tooManyTemperatures).isSuccess());
+}
+
+TEST(HostSensorCache, NeverOverwritesTheBoardReadings) {
+    // The point of the separate slot: the carrier's "board" temperature and its
+    // power channels are a different board from the controller in the creature.
+    SensorDataCache cache;
+    cache.updateSensorData(CREATURE_ID, "Beaky", 72.5, {PowerSensorReading{.name = "vbus", .voltage = 12.0}});
+
+    const auto host = hostSensorReportFromJson(carrierHostReport()).getValue().value();
+    cache.updateHostSensorData(CREATURE_ID, "Beaky", host.temperatures, host.powerReadings, host.fans,
+                               host.undervoltage);
+
+    const auto board = cache.getSensorData(CREATURE_ID);
+    ASSERT_TRUE(board.has_value());
+    EXPECT_DOUBLE_EQ(board->boardTemperature, 72.5);
+    ASSERT_EQ(board->powerReadings.size(), 1);
+    EXPECT_EQ(board->powerReadings.front().name, "vbus");
+
+    const auto allHost = cache.getAllHostSensorData();
+    ASSERT_EQ(allHost.count(CREATURE_ID), 1);
+    const auto &cached = allHost.at(CREATURE_ID);
+    EXPECT_EQ(cached.creatureName, "Beaky");
+    EXPECT_EQ(cached.temperatures.size(), 3);
+    EXPECT_EQ(cached.powerReadings.size(), 4);
+    EXPECT_EQ(cached.fans.size(), 1);
+    EXPECT_EQ(cached.undervoltage, std::optional<bool>{false});
+}
+
+TEST(HostSensorCache, StaleHostDataExpires) {
+    SensorDataCache cache;
+    cache.updateHostSensorData(CREATURE_ID, "Beaky", {{.name = "cpu", .temperatureF = 110.0}}, {}, {}, std::nullopt);
+    cache.removeStaleData(30);
+    EXPECT_EQ(cache.getAllHostSensorData().size(), 1) << "fresh data must survive";
+    cache.removeStaleData(-1);
+    EXPECT_TRUE(cache.getAllHostSensorData().empty()) << "data older than the timeout must be dropped";
 }
 
 } // namespace creatures
