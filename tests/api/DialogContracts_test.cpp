@@ -203,7 +203,19 @@ TEST(DialogContracts, Music200_ParsesCompositionPlanWithBothChunkKinds) {
 }
 
 TEST(DialogContracts, Music200_RejectsCrossModeFieldsAndBadChunks) {
-    const auto planOf = [](nlohmann::json chunks) {
+    // array_t (std::vector<json>), not json: with a json parameter,
+    // `planOf({chunk})` is the single-element brace trap. A braced list holding
+    // one element of the parameter's own type initializes from that element
+    // (dcl.init.list), so json's move constructor can win over its
+    // initializer_list constructor and `chunks` arrives as the bare chunk
+    // object rather than a one-element array -- which the parser then rightly
+    // rejects with "chunks must be an array", failing every assertion below
+    // for the wrong reason. Which constructor wins is not portable: it built
+    // the array in a Debug clang/libc++ build and the bare object in the
+    // Release gcc/libstdc++ container, which is how this survived until CI
+    // started running the suite (#279). std::vector has no competing
+    // single-json constructor, so the braced form can only mean a list.
+    const auto planOf = [](nlohmann::json::array_t chunks) {
         auto json = musicBase();
         json["composition_plan"] = {{"chunks", std::move(chunks)}};
         return json;
@@ -229,7 +241,7 @@ TEST(DialogContracts, Music200_RejectsCrossModeFieldsAndBadChunks) {
     json["force_instrumental"] = true;
     EXPECT_NE(messageOf(json).find("force_instrumental only applies"), std::string::npos);
 
-    EXPECT_NE(messageOf(planOf(nlohmann::json::array())).find("chunks must not be empty"), std::string::npos);
+    EXPECT_NE(messageOf(planOf({})).find("chunks must not be empty"), std::string::npos);
 
     // Chunk limits carry the full path so the console can point at the field.
     EXPECT_NE(messageOf(planOf({generationChunk(2999)})).find("composition_plan.chunks[0].duration_ms"),
@@ -263,19 +275,19 @@ TEST(DialogContracts, Music200_RejectsCrossModeFieldsAndBadChunks) {
     audioRef["range"]["end_ms"] = 6000;
     EXPECT_NE(messageOf(planOf({audioRef})).find("range must span"), std::string::npos);
 
-    nlohmann::json tooMany = nlohmann::json::array();
+    nlohmann::json::array_t tooMany;
     for (int i = 0; i < 31; ++i)
         tooMany.push_back(generationChunk(5000));
     EXPECT_NE(messageOf(planOf(tooMany)).find("maximum is 30"), std::string::npos);
 
-    nlohmann::json tooLong = nlohmann::json::array();
+    nlohmann::json::array_t tooLong;
     for (int i = 0; i < 6; ++i)
         tooLong.push_back(generationChunk(120000));
     EXPECT_NE(messageOf(planOf(tooLong)).find("must be 3000-600000 ms"), std::string::npos);
 
     // Every per-field limit respected, but the whole plan would not fit in the
     // take's provenance (stored three times inside a 1 MiB iXML chunk).
-    nlohmann::json tooBig = nlohmann::json::array();
+    nlohmann::json::array_t tooBig;
     for (int i = 0; i < 30; ++i) {
         auto fat = generationChunk(5000);
         fat["text"] = std::string(6000, 'x');
