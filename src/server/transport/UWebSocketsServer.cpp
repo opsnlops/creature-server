@@ -1859,6 +1859,17 @@ void UWebSocketsServer::run() {
                          [sessionId](const auto &span) { return getStreamingAdHocExchange(sessionId, span); },
                          requestRegistry, &applicationExecutor, &dispatcher);
                  })
+            .post("/api/v1/animation/ad-hoc-stream/exchange/:sessionId/play",
+                  [&applicationExecutor, &dispatcher, &requestRegistry](auto *response, auto *request) {
+                      const std::string sessionId(request->getParameter("sessionId"));
+                      runBodyRoute(
+                          response, request, "POST", "/api/v1/animation/ad-hoc-stream/exchange/{sessionId}/play",
+                          "replayExchange", "StreamingAdHocController", api::MAX_STREAMING_AD_HOC_CONTROL_BODY_BYTES,
+                          [sessionId](const std::string &body, const auto &span) {
+                              return replayStreamingAdHocExchange(sessionId, body, span);
+                          },
+                          requestRegistry, applicationExecutor, dispatcher);
+                  })
             .get("/api/v1/sound/mp3/:filename",
                  [&applicationExecutor, &dispatcher, &requestRegistry](auto *response, auto *request) {
                      const std::string filename(request->getParameter("filename"));

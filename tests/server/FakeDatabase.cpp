@@ -137,6 +137,14 @@ Result<void> Database::finalizeAdHocExchange(const creatures::AdHocExchange & /*
     return Result<void>{ServerError(ServerError::InvalidData, "FakeDatabase stub")};
 }
 
+Result<void> Database::setAdHocExchangeAnimationId(const std::string & /*sessionId*/,
+                                                   const std::string & /*animationId*/,
+                                                   std::shared_ptr<OperationSpan> /*parentSpan*/) {
+    if (g_pretendSuccess)
+        return Result<void>{};
+    return Result<void>{ServerError(ServerError::InvalidData, "FakeDatabase stub")};
+}
+
 Result<void> Database::deleteAnimation(const animationId_t & /*animationId*/,
                                        const std::shared_ptr<OperationSpan> & /*parentSpan*/) {
     if (g_pretendSuccess)

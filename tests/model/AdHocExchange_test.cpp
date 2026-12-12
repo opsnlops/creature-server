@@ -148,4 +148,35 @@ TEST(AdHocExchange, BoundsStoredArraysAndText) {
     EXPECT_FALSE(creatures::adHocExchangeFromJson(oversizedTranscript).isSuccess());
 }
 
+TEST(AdHocExchange, AnimationIdRoundTripsAndIsAbsentUntilBuilt) {
+    // Issue #289: the whole-exchange animation's id rides on the record once
+    // it exists, and the record keeps its old shape until then.
+    auto original = makeExchange();
+    EXPECT_FALSE(creatures::adHocExchangeToJson(original).contains("animation_id"));
+
+    original.animation_id = "30000000-0000-4000-8000-000000000001";
+    const auto json = creatures::adHocExchangeToJson(original);
+    EXPECT_EQ(json["animation_id"], "30000000-0000-4000-8000-000000000001");
+    auto parsed = creatures::adHocExchangeFromJson(json);
+    ASSERT_TRUE(parsed.isSuccess()) << parsed.getError()->getMessage();
+    EXPECT_EQ(parsed.getValue()->animation_id, original.animation_id);
+
+    // A record written before #289 decodes with no animation id.
+    auto legacy = creatures::adHocExchangeToJson(makeExchange());
+    auto legacyParsed = creatures::adHocExchangeFromJson(legacy);
+    ASSERT_TRUE(legacyParsed.isSuccess());
+    EXPECT_TRUE(legacyParsed.getValue()->animation_id.empty());
+}
+
+TEST(AdHocExchange, RejectsMalformedAnimationId) {
+    // Absent is the only way to say "none yet": null, "" and non-UUIDs are
+    // corrupt records, not missing ones.
+    for (const auto &bad :
+         {nlohmann::json(nullptr), nlohmann::json(""), nlohmann::json("not-a-uuid"), nlohmann::json(42)}) {
+        auto json = creatures::adHocExchangeToJson(makeExchange());
+        json["animation_id"] = bad;
+        EXPECT_FALSE(creatures::adHocExchangeFromJson(json).isSuccess()) << bad.dump();
+    }
+}
+
 } // namespace

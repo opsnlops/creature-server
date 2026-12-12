@@ -244,7 +244,7 @@ class StreamingAdHocSession {
         std::string animationId;
         std::string requestId;
         uint64_t audioSamples{0};
-        std::vector<Track> tracks; // kept only for dialog sessions, for the stitched animation
+        std::vector<Track> tracks; // every turn's frames, for the stitched exchange animation
         // Keeps the memo entry alive until the chain has played this turn
         // (a queued turn loads its audio only when it reaches the front).
         std::shared_ptr<creatures::rtp::AudioStreamBuffer> audioBuffer;

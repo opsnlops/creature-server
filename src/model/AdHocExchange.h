@@ -67,6 +67,11 @@ struct AdHocExchange {
     uint64_t duration_ms{0};
     int64_t finished_at_ms{0}; // epoch millis; 0 while streaming
     std::vector<AdHocExchangePart> parts;
+    // The whole exchange as one ad-hoc animation whose sound_file is the
+    // stitched WAV, so replaying it lines the birds up with that WAV exactly
+    // (issue #289). Empty until one is built: on records written before
+    // #289, and when the stitch or its publish failed.
+    std::string animation_id;
 
     bool operator==(const AdHocExchange &) const = default;
 };

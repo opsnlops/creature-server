@@ -159,6 +159,20 @@ Result<WavDataChunk> locateWavData(const std::filesystem::path &path) {
 
 } // namespace
 
+Result<WavAudioInfo> readWavAudioInfo(const std::filesystem::path &path) {
+    auto located = locateWavData(path);
+    if (!located.isSuccess()) {
+        return Result<WavAudioInfo>{located.getError().value()};
+    }
+    const auto chunk = located.getValue().value();
+    WavAudioInfo info;
+    info.channels = chunk.channels;
+    info.sampleRate = chunk.sampleRate;
+    info.bitsPerSample = chunk.bitsPerSample;
+    info.dataBytes = chunk.dataSize;
+    return info;
+}
+
 Result<StitchedWavInfo> stitchMultichannelWavs(const std::vector<std::filesystem::path> &parts,
                                                const std::filesystem::path &outPath, const WavProvenance &provenance) {
     if (parts.empty()) {

@@ -47,6 +47,26 @@ struct StitchedWavInfo {
 Result<StitchedWavInfo> stitchMultichannelWavs(const std::vector<std::filesystem::path> &parts,
                                                const std::filesystem::path &outPath, const WavProvenance &provenance);
 
+/// The format and length of a WAV file's audio, read from its header alone.
+struct WavAudioInfo {
+    uint16_t channels{0};
+    uint32_t sampleRate{0};
+    uint16_t bitsPerSample{0};
+    uint64_t dataBytes{0};
+
+    /// Sample frames (one sample per channel) in the data chunk.
+    [[nodiscard]] uint64_t sampleFrames() const {
+        const uint64_t frameBytes = static_cast<uint64_t>(channels) * (bitsPerSample / 8u);
+        return frameBytes == 0 ? 0 : dataBytes / frameBytes;
+    }
+};
+
+/// Read an integer-PCM WAV's fmt and data size without loading its audio
+/// (issue #289: sizing a rebuilt exchange animation against its parts).
+/// InvalidData when the file is missing, not RIFF/WAVE, not integer PCM, or
+/// has no fmt/data chunk.
+Result<WavAudioInfo> readWavAudioInfo(const std::filesystem::path &path);
+
 /// Wrap raw mono S16 LE PCM in a canonical 44-byte mono WAV header, in memory.
 /// The one shared implementation of the helper previously duplicated in
 /// DialogPreviewController and JobWorker (issue #11).

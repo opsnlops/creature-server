@@ -1076,6 +1076,8 @@ add_executable(creature-server-test
         tests/server/voice/SpeechTrackBuilder_test.cpp
         src/server/voice/SpeechTrackBuilder.cpp
         tests/server/voice/TurnConcat_test.cpp
+        tests/server/voice/ExchangeAnimation_test.cpp
+        src/server/voice/ExchangeAnimation.cpp
         tests/server/voice/StreamingTTSClient_duration_test.cpp
         tests/server/voice/DialogueWire_test.cpp
         tests/server/voice/DialogueStreamClient_live_test.cpp

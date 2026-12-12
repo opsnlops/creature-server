@@ -122,6 +122,12 @@ struct StoragePath {
 [[nodiscard]] Result<void> finalizeAdHocExchange(const creatures::AdHocExchange &exchange,
                                                  std::shared_ptr<OperationSpan> parentSpan = nullptr);
 
+// Record an exchange's stitched whole-exchange animation after the fact (issue
+// #289: built on demand for records that predate it) and fire
+// `CacheType::AdHocExchangeList`, since the exchange JSON gains `animation_id`.
+[[nodiscard]] Result<void> recordAdHocExchangeAnimation(const std::string &sessionId, const std::string &animationId,
+                                                        std::shared_ptr<OperationSpan> parentSpan = nullptr);
+
 // Republish an existing permanent animation — updates an Animation that's
 // already in the DB without producing a new sound file. Fires `CacheType::Animation`
 // ONLY (not SoundList — the sound reference didn't change). Used by the lip-sync

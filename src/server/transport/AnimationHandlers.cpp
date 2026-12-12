@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <variant>
 #include <vector>
 
 #include <fmt/format.h>
@@ -229,18 +230,10 @@ PreparedResponse interruptAnimation(const std::string &body, const std::shared_p
                                       200, "Animation interrupt scheduled successfully", api::STATUS_OK, sessionId))));
 }
 
-PreparedResponse playPreparedAdHocAnimation(const std::string &body, const std::shared_ptr<OperationSpan> &span) {
-    if (!creatures::sessionManager || !creatures::db || !creatures::creatureUniverseMap)
+std::variant<AdHocPlaybackStarted, PreparedResponse> startAdHocPlayback(const Animation &animation,
+                                                                        const std::shared_ptr<OperationSpan> &span) {
+    if (!creatures::sessionManager || !creatures::creatureUniverseMap)
         return status(500, "Ad-hoc play unavailable: server dependencies missing", span);
-    const auto parsed = parse(body, "ad-hoc animation trigger request", span,
-                              [](const auto &json) { return api::triggerAdHocAnimationRequestFromJson(json); });
-    if (!parsed.isSuccess())
-        return failure(parsed.getError().value(), span);
-    const auto request = parsed.getValue().value();
-    const auto animationResult = creatures::db->getAdHocAnimation(request.animationId, span);
-    if (!animationResult.isSuccess())
-        return failure(animationResult.getError().value(), span);
-    const auto animation = animationResult.getValue().value();
     if (animation.tracks.empty())
         return status(422, "Prepared animation has no tracks", span);
     std::vector<creatureId_t> targetCreatures;
@@ -282,17 +275,37 @@ PreparedResponse playPreparedAdHocAnimation(const std::string &body, const std::
         return failure(session.getError().value(), span);
     const auto sessionId = session.getValue().value()->getSessionId();
     if (span) {
-        span->setAttribute("animation.id", canonicalUuid(request.animationId));
+        span->setAttribute("animation.id", canonicalUuid(animation.id));
         span->setAttribute("creature.ids", creatures::joinStrings(targetCreatures, ","));
         span->setAttribute("dmx.universe", static_cast<int64_t>(universe));
         span->setAttribute("session.id", sessionId);
-        span->setSuccess();
     }
+    return AdHocPlaybackStarted{sessionId, universe, targetCreatures.size()};
+}
+
+PreparedResponse playPreparedAdHocAnimation(const std::string &body, const std::shared_ptr<OperationSpan> &span) {
+    if (!creatures::sessionManager || !creatures::db || !creatures::creatureUniverseMap)
+        return status(500, "Ad-hoc play unavailable: server dependencies missing", span);
+    const auto parsed = parse(body, "ad-hoc animation trigger request", span,
+                              [](const auto &json) { return api::triggerAdHocAnimationRequestFromJson(json); });
+    if (!parsed.isSuccess())
+        return failure(parsed.getError().value(), span);
+    const auto request = parsed.getValue().value();
+    const auto animationResult = creatures::db->getAdHocAnimation(request.animationId, span);
+    if (!animationResult.isSuccess())
+        return failure(animationResult.getError().value(), span);
+    const auto animation = animationResult.getValue().value();
+    auto started = startAdHocPlayback(animation, span);
+    if (auto *response = std::get_if<PreparedResponse>(&started))
+        return std::move(*response);
+    const auto playback = std::get<AdHocPlaybackStarted>(started);
+    if (span)
+        span->setSuccess();
     return PreparedResponse::json(
         200, api::jsonToString(api::statusResponseToJson(
                  api::makeStatusResponse(200,
                                          fmt::format("Triggered ad-hoc animation {} for {} creature(s) on universe {}",
-                                                     request.animationId, targetCreatures.size(), universe),
-                                         api::STATUS_OK, sessionId))));
+                                                     request.animationId, playback.creatureCount, playback.universe),
+                                         api::STATUS_OK, playback.sessionId))));
 }
 } // namespace creatures::transport

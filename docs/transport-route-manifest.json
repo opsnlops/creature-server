@@ -1,6 +1,6 @@
 {
   "description": "Frozen public HTTP and WebSocket route surface served by UWebSocketsServer.cpp. Documentation fields feed /api/openapi.json and the API browser.",
-  "route_count": 126,
+  "route_count": 127,
   "routes": [
     {
       "method": "GET",
@@ -227,6 +227,48 @@
         "409": [
           "application/json; charset=utf-8"
         ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/animation/ad-hoc-stream/exchange/{sessionId}/play",
+      "handler": "replayExchange",
+      "controller": "StreamingAdHocController",
+      "source": "src/server/transport/UWebSocketsServer.cpp",
+      "summary": "Replay a streamed ad-hoc exchange on the creatures",
+      "description": "Plays the exchange's whole-exchange animation (its animation_id), whose audio is the stitched WAV served by /exchange/{sessionId}/audio.wav, so every replay lines up with that WAV. Takes over idle creatures only and starts on the next frame. Exchanges finished before 3.54.0 have no animation_id: the first replay builds one from the sentence animations and records it. 409 while the exchange is still streaming or a performer is busy; 410 once the TTL has removed its animation or audio; 422 when it has nothing rendered to replay. The body is optional and, when sent, must be an empty JSON object.",
+      "tags": [
+        "Streaming Ad-Hoc Speech"
+      ],
+      "responses": {
+        "200": [
+          "application/json; charset=utf-8"
+        ],
+        "400": [
+          "application/json; charset=utf-8"
+        ],
+        "404": [
+          "application/json; charset=utf-8"
+        ],
+        "409": [
+          "application/json; charset=utf-8"
+        ],
+        "410": [
+          "application/json; charset=utf-8"
+        ],
+        "422": [
+          "application/json; charset=utf-8"
+        ],
+        "500": [
+          "application/json; charset=utf-8"
+        ]
+      },
+      "path_params": {
+        "sessionId": "Streaming session ID of a finished exchange"
+      },
+      "request_body": {
+        "content_type": "application/json",
+        "required": false
       }
     },
     {
