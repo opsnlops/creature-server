@@ -128,6 +128,9 @@ curl -X POST http://localhost:8000/api/v1/animation/ad-hoc-stream/exchange/<sess
 - Exchanges finished before 3.54.0 have no `animation_id`. The first replay rebuilds one from the
   sentences' ad-hoc animations and the stitched WAV, records it, and fires an `ad-hoc-exchange-list`
   cache invalidation so clients pick up the new `animation_id`.
+  Dialog exchanges from before 3.54.0 already published a stitched animation at `/finish` but never
+  recorded its id, so after their first replay the ad-hoc animation list briefly shows two of them,
+  until the older one's TTL runs out.
 - `404` unknown session; `409` still `streaming`, or a performer busy/unregistered; `410` the TTL has
   removed the animation, the sentence animations or the audio; `422` nothing was rendered (`failed`).
 

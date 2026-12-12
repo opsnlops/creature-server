@@ -2,10 +2,12 @@
 
 #include <chrono>
 #include <filesystem>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -39,9 +41,25 @@ extern std::shared_ptr<ObjectCache<creatureId_t, universe_t>> creatureUniverseMa
 namespace creatures::transport {
 namespace {
 
-// One rebuild at a time, so two replays of the same pre-#289 exchange can't
-// each publish their own copy of its animation.
-std::mutex exchangeRebuildMutex;
+// One rebuild at a time per exchange, so two replays of the same pre-#289
+// exchange can't each publish their own copy of its animation, while
+// rebuilds of different exchanges don't wait on each other.
+std::mutex exchangeRebuildLocksMutex;
+std::unordered_map<std::string, std::weak_ptr<std::mutex>> exchangeRebuildLocks;
+
+std::shared_ptr<std::mutex> exchangeRebuildLock(const std::string &sessionId) {
+    std::lock_guard<std::mutex> guard(exchangeRebuildLocksMutex);
+    for (auto iterator = exchangeRebuildLocks.begin(); iterator != exchangeRebuildLocks.end();) {
+        iterator = iterator->second.expired() ? exchangeRebuildLocks.erase(iterator) : std::next(iterator);
+    }
+    auto &slot = exchangeRebuildLocks[sessionId];
+    auto lock = slot.lock();
+    if (!lock) {
+        lock = std::make_shared<std::mutex>();
+        slot = lock;
+    }
+    return lock;
+}
 
 std::string exchangeLabel(const AdHocExchange &exchange) {
     return exchange.title.empty() ? fmt::format("exchange {}", exchange.session_id)
@@ -460,7 +478,8 @@ PreparedResponse replayStreamingAdHocExchange(const std::string &sessionId, cons
     } else {
         // Finished before #289: build it now, once. Look again under the lock
         // in case a replay that was waiting on it has just built it.
-        std::lock_guard<std::mutex> rebuildLock(exchangeRebuildMutex);
+        const auto rebuildMutex = exchangeRebuildLock(canonicalSessionId);
+        std::lock_guard<std::mutex> rebuildLock(*rebuildMutex);
         auto again = creatures::db->getAdHocExchange(canonicalSessionId, operation);
         if (again.isSuccess() && !again.getValue()->exchange.animation_id.empty()) {
             exchange = again.getValue()->exchange;
