@@ -1881,6 +1881,17 @@ void UWebSocketsServer::run() {
                          },
                          requestRegistry, &applicationExecutor, &dispatcher);
                  })
+            .get("/api/v1/sound/wav/:filename",
+                 [&applicationExecutor, &dispatcher, &requestRegistry](auto *response, auto *request) {
+                     const std::string filename(request->getParameter("filename"));
+                     runBodylessRoute(
+                         response, request, "GET", "/api/v1/sound/wav/{filename}", "getSoundMonoWav", "SoundController",
+                         false,
+                         [filename](const auto &span) {
+                             return renderSoundRendition(filename, ws::SoundRenditionFormat::Wav, span);
+                         },
+                         requestRegistry, &applicationExecutor, &dispatcher);
+                 })
             .get("/api/v1/sound/provenance/:filename",
                  [&applicationExecutor, &dispatcher, &requestRegistry](auto *response, auto *request) {
                      const std::string filename(request->getParameter("filename"));

@@ -8,6 +8,7 @@
 #include "server/audio/Mp3Writer.h"
 #include "server/audio/OggOpusWriter.h"
 #include "server/voice/IxmlReader.h"
+#include "server/voice/PcmWavWriter.h"
 
 namespace creatures::ws {
 
@@ -167,23 +168,58 @@ SoundRenditionService::Comments SoundRenditionService::provenanceTags(const crea
     return comments;
 }
 
+creatures::voice::WavProvenance SoundRenditionService::monoWavProvenance(const creatures::voice::WavProvenance &source,
+                                                                         const std::string &artistOverride) {
+    auto provenance = source;
+    // Same cast rule as the ARTIST tag (#153): script speakers, else the
+    // animation's cast, else the lane names.
+    std::string performers = performerList(source);
+    if (source.script.empty() && !artistOverride.empty()) {
+        performers = artistOverride;
+    }
+    provenance.tracks = {{1, performers.empty() ? std::string{"Mono mix"} : "Mono mix: " + performers}};
+    return provenance;
+}
+
 creatures::Result<SoundRendition>
 SoundRenditionService::renderMonoPcm(const std::vector<int16_t> &samples, int sampleRate,
                                      const creatures::voice::WavProvenance &provenance, SoundRenditionFormat format,
                                      const std::string &artistOverride) const {
+    SoundRendition rendition;
+    switch (format) {
+    case SoundRenditionFormat::Wav: {
+        // Lossless: the downmix as-is, never resampled, with the provenance
+        // carried as iXML rather than ID3/Vorbis tags (#287).
+        std::vector<uint8_t> pcm;
+        pcm.reserve(samples.size() * 2);
+        for (const auto sample : samples) {
+            const auto bits = static_cast<uint16_t>(sample);
+            pcm.push_back(static_cast<uint8_t>(bits & 0xFF));
+            pcm.push_back(static_cast<uint8_t>((bits >> 8) & 0xFF));
+        }
+        const auto monoProvenance = monoWavProvenance(provenance, artistOverride);
+        rendition.bytes = creatures::voice::wrapMonoPcmAsWav(pcm, static_cast<uint32_t>(sampleRate), &monoProvenance);
+        rendition.mimeType = "audio/wav";
+        rendition.extension = ".wav";
+        return creatures::Result<SoundRendition>{std::move(rendition)};
+    }
+    case SoundRenditionFormat::Mp3:
+    case SoundRenditionFormat::OggOpus:
+        break;
+    }
+
     const auto comments = provenanceTags(provenance, artistOverride);
+    const bool mp3 = format == SoundRenditionFormat::Mp3;
     creatures::Result<std::vector<uint8_t>> encoded =
-        format == SoundRenditionFormat::Mp3
-            ? creatures::audio::encodeMonoToMp3(samples, sampleRate, creatures::audio::kShareableMp3Bitrate, comments)
+        mp3 ? creatures::audio::encodeMonoToMp3(samples, sampleRate, creatures::audio::kShareableMp3Bitrate, comments)
             : creatures::audio::encodeMonoToOggOpus(samples, sampleRate, creatures::audio::kShareableOpusBitrate,
                                                     comments);
     if (!encoded.isSuccess()) {
         return creatures::Result<SoundRendition>{encoded.getError().value()};
     }
-    SoundRendition rendition;
     rendition.bytes = encoded.getValue().value();
-    rendition.mimeType = format == SoundRenditionFormat::Mp3 ? "audio/mpeg" : "audio/ogg";
-    rendition.extension = format == SoundRenditionFormat::Mp3 ? ".mp3" : ".ogg";
+    rendition.mimeType = mp3 ? "audio/mpeg" : "audio/ogg";
+    rendition.extension = mp3 ? ".mp3" : ".ogg";
     return creatures::Result<SoundRendition>{std::move(rendition)};
 }
 

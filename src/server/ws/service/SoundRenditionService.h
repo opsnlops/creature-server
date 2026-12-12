@@ -12,7 +12,9 @@
 
 namespace creatures::ws {
 
-enum class SoundRenditionFormat { Mp3, OggOpus };
+/// Every rendition is the same mono downmix (`loadWavAsMono`); the format only
+/// picks the container. `Wav` is lossless 16-bit PCM at the source's rate (#287).
+enum class SoundRenditionFormat { Mp3, OggOpus, Wav };
 
 struct SoundRendition {
     std::vector<uint8_t> bytes;
@@ -46,6 +48,12 @@ class SoundRenditionService {
                                                                   const creatures::voice::WavProvenance &provenance,
                                                                   SoundRenditionFormat format,
                                                                   const std::string &artistOverride = {}) const;
+
+    /// The iXML provenance for a mono WAV rendition (#287): the source's, with the
+    /// 17-lane TRACK_LIST replaced by one honest track — channel 1, the mix of
+    /// everyone who performs in it.
+    [[nodiscard]] static creatures::voice::WavProvenance
+    monoWavProvenance(const creatures::voice::WavProvenance &source, const std::string &artistOverride = {});
 
     /// `artistOverride` replaces the lane-derived ARTIST when the provenance has
     /// no script; script speakers always win when present (#153).
