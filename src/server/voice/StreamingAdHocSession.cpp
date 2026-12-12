@@ -1224,12 +1224,9 @@ void StreamingAdHocSession::playbackThreadFunc() {
                 outcome.requestId = rendered.requestId;
                 outcome.audioSamples = rendered.audioSamples;
                 outcome.audioBuffer = std::move(rendered.audioBuffer);
-                // The stitched exchange animation (#186) needs every turn's
-                // frames; a plain ad-hoc stream doesn't build one, so don't
-                // hold a copy of every sentence for it.
-                if (config_.dialog) {
-                    outcome.tracks = std::move(animation.tracks);
-                }
+                // The stitched exchange animation (#186, and for every
+                // stream since #289) needs every turn's frames.
+                outcome.tracks = std::move(animation.tracks);
             }
             lock.lock();
             sentenceOutcomes_.push_back(std::move(outcome));
@@ -1356,9 +1353,7 @@ Result<StreamingFinishResult> StreamingAdHocSession::finish(SpanParent triggerSp
         }
         parts.push_back(std::move(part));
         partWavs.push_back(tempDir / fmt::format("s{}.wav", i + 1));
-        if (config_.dialog) {
-            turnParts.push_back({std::move(outcome.tracks), outcome.audioSamples});
-        }
+        turnParts.push_back({std::move(outcome.tracks), outcome.audioSamples});
         if (!outcome.requestId.empty()) {
             generationIds.push_back(outcome.requestId);
         }
@@ -1449,72 +1444,71 @@ Result<StreamingFinishResult> StreamingAdHocSession::finish(SpanParent triggerSp
 
             // The whole exchange as one N-track ad-hoc animation (issue #186),
             // sized against the stitched audio so lip sync stays aligned to
-            // the last word. Best-effort: the turns already played and the
-            // exchange record stands whether or not this lands.
-            if (config_.dialog) {
-                auto animationSpan = creatures::observability ? creatures::observability->createChildOperationSpan(
-                                                                    "StreamingAdHocSession.stitchAnimation", finishSpan)
-                                                              : nullptr;
-                const std::string stitchedAnimationId = util::generateUUID();
-                auto concatResult = concatTurnTracks(turnParts, msPerFrame_, 48000, stitchedAnimationId);
-                if (!concatResult.isSuccess()) {
-                    warn("Unable to stitch exchange animation for session {}: {}", sessionId_,
-                         concatResult.getError()->getMessage());
-                    const auto failure = concatResult.getError().value();
-                    recordSpanError(animationSpan, failure.getMessage(), "ExchangeAnimationConcatFailed",
+            // the last word. Built for single-creature streams too (#289): it
+            // is what replaying an exchange for filming plays. Best-effort:
+            // the turns already played and the exchange record stands
+            // whether or not this lands.
+            auto animationSpan = creatures::observability ? creatures::observability->createChildOperationSpan(
+                                                                "StreamingAdHocSession.stitchAnimation", finishSpan)
+                                                          : nullptr;
+            const std::string stitchedAnimationId = util::generateUUID();
+            auto concatResult = concatTurnTracks(turnParts, msPerFrame_, 48000, stitchedAnimationId);
+            if (!concatResult.isSuccess()) {
+                warn("Unable to stitch exchange animation for session {}: {}", sessionId_,
+                     concatResult.getError()->getMessage());
+                const auto failure = concatResult.getError().value();
+                recordSpanError(animationSpan, failure.getMessage(), "ExchangeAnimationConcatFailed",
+                                failure.getCode());
+            } else {
+                auto concatenated = concatResult.getValue().value();
+                Animation animation = participants_.front().baseAnimation;
+                animation.id = stitchedAnimationId;
+                animation.metadata.animation_id = animation.id;
+                animation.metadata.title = exchange.title;
+                animation.metadata.sound_file = stitchedPath.string();
+                animation.metadata.note = transcript;
+                animation.metadata.number_of_frames = static_cast<uint32_t>(concatenated.totalFrames);
+                animation.metadata.milliseconds_per_frame = msPerFrame_;
+                animation.metadata.multitrack_audio = true;
+                // Same provenance the dialog job stamps (#119), so "is
+                // this render stale against its stage?" is one comparison.
+                animation.metadata.render_seed = renderSeed_;
+                animation.metadata.source_render_choices.clear();
+                for (const auto &participant : participants_) {
+                    creatures::CreatureRenderChoice choice;
+                    choice.creature_id = participant.creatureId;
+                    choice.speech_loop_animation_id = participant.speechAnimationId;
+                    choice.idle_animation_id = participant.idleAnimationId;
+                    choice.idle_start_offset = static_cast<uint32_t>(participant.idleStartOffset);
+                    animation.metadata.source_render_choices.push_back(std::move(choice));
+                }
+                if (haveStage_) {
+                    animation.metadata.source_stage_id = stage_.id;
+                    animation.metadata.source_stage_updated_at = stage_.updated_at;
+                }
+                animation.tracks = std::move(concatenated.tracks);
+
+                auto publishResult = creatures::storage::publishAdHocAnimation(animation, animationSpan);
+                if (!publishResult.isSuccess()) {
+                    warn("Unable to publish exchange animation for session {}: {}", sessionId_,
+                         publishResult.getError()->getMessage());
+                    const auto failure = publishResult.getError().value();
+                    recordSpanError(animationSpan, failure.getMessage(), "ExchangeAnimationPublishFailed",
                                     failure.getCode());
                 } else {
-                    auto concatenated = concatResult.getValue().value();
-                    Animation animation = participants_.front().baseAnimation;
-                    animation.id = stitchedAnimationId;
-                    animation.metadata.animation_id = animation.id;
-                    animation.metadata.title = exchange.title;
-                    animation.metadata.sound_file = stitchedPath.string();
-                    animation.metadata.note = transcript;
-                    animation.metadata.number_of_frames = static_cast<uint32_t>(concatenated.totalFrames);
-                    animation.metadata.milliseconds_per_frame = msPerFrame_;
-                    animation.metadata.multitrack_audio = true;
-                    // Same provenance the dialog job stamps (#119), so "is
-                    // this render stale against its stage?" is one comparison.
-                    animation.metadata.render_seed = renderSeed_;
-                    animation.metadata.source_render_choices.clear();
-                    for (const auto &participant : participants_) {
-                        creatures::CreatureRenderChoice choice;
-                        choice.creature_id = participant.creatureId;
-                        choice.speech_loop_animation_id = participant.speechAnimationId;
-                        choice.idle_animation_id = participant.idleAnimationId;
-                        choice.idle_start_offset = static_cast<uint32_t>(participant.idleStartOffset);
-                        animation.metadata.source_render_choices.push_back(std::move(choice));
-                    }
-                    if (haveStage_) {
-                        animation.metadata.source_stage_id = stage_.id;
-                        animation.metadata.source_stage_updated_at = stage_.updated_at;
-                    }
-                    animation.tracks = std::move(concatenated.tracks);
-
-                    auto publishResult = creatures::storage::publishAdHocAnimation(animation, animationSpan);
-                    if (!publishResult.isSuccess()) {
-                        warn("Unable to publish exchange animation for session {}: {}", sessionId_,
-                             publishResult.getError()->getMessage());
-                        const auto failure = publishResult.getError().value();
-                        recordSpanError(animationSpan, failure.getMessage(), "ExchangeAnimationPublishFailed",
-                                        failure.getCode());
-                    } else {
-                        exchangeAnimationId = animation.id;
-                        if (animationSpan) {
-                            animationSpan->setAttribute("animation.id", animation.id);
-                            animationSpan->setAttribute("animation.frames",
-                                                        static_cast<int64_t>(concatenated.totalFrames));
-                            animationSpan->setAttribute("animation.tracks",
-                                                        static_cast<int64_t>(animation.tracks.size()));
-                            animationSpan->setSuccess();
-                        }
+                    exchangeAnimationId = animation.id;
+                    if (animationSpan) {
+                        animationSpan->setAttribute("animation.id", animation.id);
+                        animationSpan->setAttribute("animation.frames", static_cast<int64_t>(concatenated.totalFrames));
+                        animationSpan->setAttribute("animation.tracks", static_cast<int64_t>(animation.tracks.size()));
+                        animationSpan->setSuccess();
                     }
                 }
             }
         }
     }
     exchange.parts = parts;
+    exchange.animation_id = exchangeAnimationId;
 
     // Best-effort like the insert in start(): the speech already played, so a
     // failed record update must never turn /finish into an error.

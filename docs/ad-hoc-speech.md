@@ -109,6 +109,31 @@ curl -sS -X POST http://localhost:8000/api/v1/animation/dialog-stream/finish \
   the complete-scene `/dialog` render (ElevenLabs Text-to-Dialogue) does. Use this when latency matters
   more than joint conditioning.
 
+## Replaying an exchange (for filming)
+
+Since 3.54.0 every finished stream, single-creature or dialog, also publishes the whole exchange as one
+ad-hoc animation whose sound is the stitched WAV, and records its id on the exchange as `animation_id`
+(absent until it exists). Replaying it moves the birds exactly in step with
+`…/exchange/{session_id}/audio.wav`, so one exchange can be filmed several times and that WAV laid under
+the cut.
+
+```bash
+curl -X POST http://localhost:8000/api/v1/animation/ad-hoc-stream/exchange/<session_id>/play
+# {"code":200,"status":"ok","session_id":"<playback session>",
+#  "message":"Replaying exchange 'Beaky & Mango - …' (12.3s) for 2 creature(s) on universe 1"}
+```
+
+- Plays like `/animation/ad-hoc/play`: universe from the tracks, idle creatures only, starting on the next
+  frame. The body is optional; send nothing or `{}`.
+- Exchanges finished before 3.54.0 have no `animation_id`. The first replay rebuilds one from the
+  sentences' ad-hoc animations and the stitched WAV, records it, and fires an `ad-hoc-exchange-list`
+  cache invalidation so clients pick up the new `animation_id`.
+  Dialog exchanges from before 3.54.0 already published a stitched animation at `/finish` but never
+  recorded its id, so after their first replay the ad-hoc animation list briefly shows two of them,
+  until the older one's TTL runs out.
+- `404` unknown session; `409` still `streaming`, or a performer busy/unregistered; `410` the TTL has
+  removed the animation, the sentence animations or the audio; `422` nothing was rendered (`failed`).
+
 ## Configuration
 
 | Setting | Purpose | Default / Example |

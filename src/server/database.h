@@ -354,6 +354,10 @@ class Database {
                                                                 std::shared_ptr<OperationSpan> parentSpan = nullptr);
     Result<AdHocExchangeRecord> getAdHocExchange(const std::string &sessionId,
                                                  std::shared_ptr<OperationSpan> parentSpan = nullptr);
+    // Record the stitched whole-exchange animation on an existing exchange
+    // (issue #289). Touches only animation_id; NotFound when the record is gone.
+    Result<void> setAdHocExchangeAnimationId(const std::string &sessionId, const std::string &animationId,
+                                             std::shared_ptr<OperationSpan> parentSpan = nullptr);
 
     /**
      * Request that the database perform a health check

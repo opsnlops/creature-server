@@ -329,6 +329,14 @@ Result<void> finalizeAdHocExchange(const creatures::AdHocExchange &exchange,
         CacheType::AdHocExchangeList);
 }
 
+Result<void> recordAdHocExchangeAnimation(const std::string &sessionId, const std::string &animationId,
+                                          std::shared_ptr<OperationSpan> parentSpan) {
+    return runPublisher(
+        "recordAdHocExchangeAnimation",
+        [&] { return creatures::db->setAdHocExchangeAnimationId(sessionId, animationId, parentSpan); },
+        CacheType::AdHocExchangeList);
+}
+
 Result<creatures::Animation> republishAnimation(const std::string &animationJson,
                                                 std::shared_ptr<OperationSpan> parentSpan) {
     // Animation only — no SoundList invalidation because the sound file

@@ -224,6 +224,65 @@ Result<void> Database::finalizeAdHocExchange(const creatures::AdHocExchange &exc
     }
 }
 
+Result<void> Database::setAdHocExchangeAnimationId(const std::string &sessionId, const std::string &animationId,
+                                                   std::shared_ptr<OperationSpan> parentSpan) {
+    if (!parentSpan) {
+        warn("no parent span provided for Database.setAdHocExchangeAnimationId, creating a root span");
+    }
+    auto dbSpan =
+        creatures::observability->createChildOperationSpan("Database.setAdHocExchangeAnimationId", parentSpan);
+    if (dbSpan) {
+        dbSpan->setAttribute("database.collection", ADHOC_EXCHANGES_COLLECTION);
+        dbSpan->setAttribute("database.operation", "update_one");
+        dbSpan->setAttribute("database.system", "mongodb");
+        dbSpan->setAttribute("database.name", DB_NAME);
+        dbSpan->setAttribute("session.id", sessionId);
+        dbSpan->setAttribute("animation.id", animationId);
+    }
+
+    try {
+        auto collectionResult = getCollection(ADHOC_EXCHANGES_COLLECTION);
+        if (!collectionResult.isSuccess()) {
+            auto err = collectionResult.getError().value();
+            recordSpanError(dbSpan, err.getMessage(), "DatabaseError", err.getCode());
+            return Result<void>{err};
+        }
+        auto collectionLease = collectionResult.getValue().value();
+        auto &collection = collectionLease->collection();
+
+        auto mongoSpan =
+            creatures::observability->createChildOperationSpan("setAdHocExchangeAnimationId.mongoQuery", dbSpan);
+        auto filter = document{} << "session_id" << sessionId << bsoncxx::builder::stream::finalize;
+        auto update = document{} << "$set" << bsoncxx::builder::stream::open_document << "animation_id" << animationId
+                                 << bsoncxx::builder::stream::close_document << bsoncxx::builder::stream::finalize;
+        auto result = collection.update_one(filter.view(), update.view());
+        if (mongoSpan)
+            mongoSpan->setSuccess();
+
+        if (!result || result->matched_count() == 0) {
+            std::string errorMessage =
+                fmt::format("No ad-hoc exchange {} to record animation {} on (TTL'd already?)", sessionId, animationId);
+            warn(errorMessage);
+            recordSpanError(dbSpan, errorMessage, "NotFound", ServerError::NotFound);
+            return Result<void>{ServerError(ServerError::NotFound, errorMessage)};
+        }
+
+        info("Recorded animation {} on ad-hoc exchange {}", animationId, sessionId);
+        if (dbSpan)
+            dbSpan->setSuccess();
+        return Result<void>{};
+
+    } catch (const std::exception &e) {
+        std::string errorMessage =
+            fmt::format("Failed to record animation {} on ad-hoc exchange {}: {}", animationId, sessionId, e.what());
+        error(errorMessage);
+        if (dbSpan)
+            dbSpan->recordException(e);
+        recordSpanError(dbSpan, errorMessage, "std::exception", ServerError::DatabaseError);
+        return Result<void>{ServerError(ServerError::DatabaseError, errorMessage)};
+    }
+}
+
 Result<std::vector<AdHocExchangeRecord>> Database::listAdHocExchanges(int limit,
                                                                       std::shared_ptr<OperationSpan> parentSpan) {
     if (!parentSpan) {

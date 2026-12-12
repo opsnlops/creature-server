@@ -1,21 +1,32 @@
 #include "server/transport/DialogStreamHandlers.h"
 
 #include <chrono>
+#include <filesystem>
+#include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <variant>
+#include <vector>
 
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
 #include "api/DialogStreamContracts.h"
 #include "api/JsonResponse.h"
+#include "server/animation/SessionManager.h"
 #include "server/config.h"
 #include "server/config/Configuration.h"
 #include "server/database.h"
+#include "server/storage/Storage.h"
+#include "server/transport/AnimationHandlers.h"
 #include "server/transport/HandlerSupport.h"
+#include "server/voice/ExchangeAnimation.h"
 #include "server/voice/StreamingAdHocSession.h"
 #include "util/ObservabilityManager.h"
+#include "util/cache.h"
 #include "util/helpers.h"
 #include "util/uuidUtils.h"
 
@@ -23,10 +34,117 @@ namespace creatures {
 extern std::shared_ptr<Configuration> config;
 extern std::shared_ptr<Database> db;
 extern std::shared_ptr<ObservabilityManager> observability;
+extern std::shared_ptr<SessionManager> sessionManager;
+extern std::shared_ptr<ObjectCache<creatureId_t, universe_t>> creatureUniverseMap;
 } // namespace creatures
 
 namespace creatures::transport {
-namespace {} // namespace
+namespace {
+
+// One rebuild at a time per exchange, so two replays of the same pre-#289
+// exchange can't each publish their own copy of its animation, while
+// rebuilds of different exchanges don't wait on each other.
+std::mutex exchangeRebuildLocksMutex;
+std::unordered_map<std::string, std::weak_ptr<std::mutex>> exchangeRebuildLocks;
+
+std::shared_ptr<std::mutex> exchangeRebuildLock(const std::string &sessionId) {
+    std::lock_guard<std::mutex> guard(exchangeRebuildLocksMutex);
+    for (auto iterator = exchangeRebuildLocks.begin(); iterator != exchangeRebuildLocks.end();) {
+        iterator = iterator->second.expired() ? exchangeRebuildLocks.erase(iterator) : std::next(iterator);
+    }
+    auto &slot = exchangeRebuildLocks[sessionId];
+    auto lock = slot.lock();
+    if (!lock) {
+        lock = std::make_shared<std::mutex>();
+        slot = lock;
+    }
+    return lock;
+}
+
+std::string exchangeLabel(const AdHocExchange &exchange) {
+    return exchange.title.empty() ? fmt::format("exchange {}", exchange.session_id)
+                                  : fmt::format("exchange '{}'", exchange.title);
+}
+
+/// Build, publish and record the whole-exchange animation for an exchange
+/// finished before #289. Answers the response to send when it can't.
+std::variant<Animation, PreparedResponse> rebuildExchangeAnimation(const AdHocExchange &exchange,
+                                                                   const std::shared_ptr<OperationSpan> &operation,
+                                                                   const std::shared_ptr<OperationSpan> &span) {
+    const auto label = exchangeLabel(exchange);
+    std::vector<Animation> partAnimations;
+    partAnimations.reserve(exchange.parts.size());
+    for (const auto &part : exchange.parts) {
+        const auto partResult = creatures::db->getAdHocAnimation(part.animation_id, operation);
+        if (!partResult.isSuccess()) {
+            const auto error = partResult.getError().value();
+            if (error.getCode() == ServerError::NotFound)
+                return errorStatus(
+                    410, fmt::format("The sentence animations for {} have expired, so it can't be replayed", label),
+                    span, "ExchangeExpired");
+            return serverErrorStatus(error, span);
+        }
+        partAnimations.push_back(partResult.getValue().value());
+    }
+
+    const auto stitchedResult = voice::readWavAudioInfo(exchange.sound_file);
+    if (!stitchedResult.isSuccess())
+        return errorStatus(
+            500, fmt::format("Can't read the audio for {}: {}", label, stitchedResult.getError()->getMessage()), span,
+            "ExchangeAudioUnreadable");
+    const auto stitched = stitchedResult.getValue().value();
+
+    std::vector<std::filesystem::path> partWavs;
+    std::vector<uint64_t> partDurations;
+    for (const auto &part : exchange.parts) {
+        partWavs.push_back(voice::exchangePartWavPath(exchange.sound_file, part.index));
+        partDurations.push_back(part.duration_ms);
+    }
+    const auto samplesResult = voice::exchangePartSamples(partWavs, partDurations, stitched);
+    if (!samplesResult.isSuccess())
+        return errorStatus(
+            422, fmt::format("Can't time {} against its audio: {}", label, samplesResult.getError()->getMessage()),
+            span, "ExchangeRebuildFailed");
+
+    const auto built = voice::buildExchangeAnimation(exchange, partAnimations, samplesResult.getValue().value(),
+                                                     stitched.sampleRate, util::generateUUID());
+    if (!built.isSuccess())
+        return errorStatus(422, fmt::format("Can't rebuild {} for replay: {}", label, built.getError()->getMessage()),
+                           span, "ExchangeRebuildFailed");
+    const auto animation = built.getValue().value();
+
+    const auto published = creatures::storage::publishAdHocAnimation(animation, operation);
+    if (!published.isSuccess()) {
+        const auto error = published.getError().value();
+        // The store refusing what we built (too long, say) is not the
+        // client's fault, so it must not come back as a 400.
+        if (error.getCode() == ServerError::InvalidData)
+            return errorStatus(422,
+                               fmt::format("Can't store the replay animation for {}: {}", label, error.getMessage()),
+                               span, "ExchangeRebuildFailed");
+        return serverErrorStatus(error, span);
+    }
+
+    // The animation is stored either way; failing to remember it only means
+    // the next replay rebuilds it again, so this never stops the replay.
+    const auto recorded =
+        creatures::storage::recordAdHocExchangeAnimation(exchange.session_id, animation.id, operation);
+    if (!recorded.isSuccess()) {
+        warn("Replay of exchange {} built animation {} but couldn't record it: {}", exchange.session_id, animation.id,
+             recorded.getError()->getMessage());
+        if (span)
+            span->setAttribute("exchange.animation.recorded", false);
+    }
+    if (span) {
+        span->setAttribute("exchange.animation.rebuilt", true);
+        span->setAttribute("animation.frames", static_cast<int64_t>(animation.metadata.number_of_frames));
+    }
+    info("Rebuilt the replay animation {} for exchange {} ({} parts)", animation.id, exchange.session_id,
+         exchange.parts.size());
+    return animation;
+}
+
+} // namespace
 
 PreparedResponse startDialogStream(const std::string &body, const std::shared_ptr<OperationSpan> &span) {
     if (!creatures::config || !creatures::db)
@@ -287,6 +405,112 @@ PreparedResponse getStreamingAdHocExchange(const std::string &sessionId, const s
     }
     return PreparedResponse::json(
         200, api::adHocExchangeResponseToJson(record.exchange, formatTimeISO8601(record.createdAt), finishedAt).dump());
+}
+
+PreparedResponse replayStreamingAdHocExchange(const std::string &sessionId, const std::string &body,
+                                              const std::shared_ptr<OperationSpan> &span) {
+    // Checked before anything is built, so a rebuild never publishes for a
+    // replay that couldn't play.
+    if (!creatures::db || !creatures::sessionManager || !creatures::creatureUniverseMap)
+        return errorStatus(500, "Exchange replay unavailable: server dependencies missing", span);
+    if (!isUuidShape(sessionId))
+        return errorStatus(400, "sessionId must be a UUID", span);
+    if (!body.empty()) {
+        const auto parsed = parseBody(body, "ad-hoc.stream.exchange.play", "exchange replay request",
+                                      api::exchangeReplayRequestFromJson, span);
+        if (!parsed.isSuccess())
+            return serverErrorStatus(parsed.getError().value(), span);
+    }
+    const auto canonicalSessionId = canonicalUuid(sessionId);
+    if (span)
+        span->setAttribute("session.id", canonicalSessionId);
+    auto operation =
+        creatures::observability
+            ? creatures::observability->createChildOperationSpan("StreamingAdHocController.replayExchange", span)
+            : nullptr;
+
+    auto lookup = creatures::db->getAdHocExchange(canonicalSessionId, operation);
+    if (!lookup.isSuccess()) {
+        const auto error = lookup.getError().value();
+        if (error.getCode() == ServerError::NotFound)
+            return errorStatus(404, fmt::format("No exchange {}; it may have expired", canonicalSessionId), span,
+                               "NotFound");
+        return serverErrorStatus(error, span);
+    }
+    auto exchange = lookup.getValue().value().exchange;
+    const auto label = exchangeLabel(exchange);
+    if (span)
+        span->setAttribute("exchange.status", exchange.status);
+
+    if (exchange.status == EXCHANGE_STATUS_STREAMING)
+        return errorStatus(409, fmt::format("The {} is still streaming; replay it once it finishes", label), span,
+                           "ExchangeStillStreaming");
+    if (exchange.parts.empty() || exchange.sound_file.empty())
+        return errorStatus(422, fmt::format("The {} has no rendered speech to replay", label), span,
+                           "ExchangeNotReplayable");
+    std::error_code existsError;
+    const bool audioExists = std::filesystem::exists(exchange.sound_file, existsError);
+    if (existsError)
+        return errorStatus(500, fmt::format("Can't check the audio for {}: {}", label, existsError.message()), span,
+                           "ExchangeAudioUnreadable");
+    if (!audioExists)
+        return errorStatus(410, fmt::format("The audio for {} has been cleaned up, so it can't be replayed", label),
+                           span, "ExchangeExpired");
+
+    const auto loadStored = [&](const std::string &animationId) -> std::variant<Animation, PreparedResponse> {
+        const auto stored = creatures::db->getAdHocAnimation(animationId, operation);
+        if (!stored.isSuccess()) {
+            const auto error = stored.getError().value();
+            if (error.getCode() == ServerError::NotFound)
+                return errorStatus(410, fmt::format("The animation for {} has expired, so it can't be replayed", label),
+                                   span, "ExchangeExpired");
+            return serverErrorStatus(error, span);
+        }
+        return stored.getValue().value();
+    };
+
+    std::optional<Animation> animation;
+    if (!exchange.animation_id.empty()) {
+        auto stored = loadStored(exchange.animation_id);
+        if (auto *response = std::get_if<PreparedResponse>(&stored))
+            return std::move(*response);
+        animation = std::get<Animation>(std::move(stored));
+    } else {
+        // Finished before #289: build it now, once. Look again under the lock
+        // in case a replay that was waiting on it has just built it.
+        const auto rebuildMutex = exchangeRebuildLock(canonicalSessionId);
+        std::lock_guard<std::mutex> rebuildLock(*rebuildMutex);
+        auto again = creatures::db->getAdHocExchange(canonicalSessionId, operation);
+        if (again.isSuccess() && !again.getValue()->exchange.animation_id.empty()) {
+            exchange = again.getValue()->exchange;
+            auto stored = loadStored(exchange.animation_id);
+            if (auto *response = std::get_if<PreparedResponse>(&stored))
+                return std::move(*response);
+            animation = std::get<Animation>(std::move(stored));
+        } else {
+            auto rebuilt = rebuildExchangeAnimation(exchange, operation, span);
+            if (auto *response = std::get_if<PreparedResponse>(&rebuilt))
+                return std::move(*response);
+            animation = std::get<Animation>(std::move(rebuilt));
+        }
+    }
+
+    auto started = startAdHocPlayback(*animation, span);
+    if (auto *response = std::get_if<PreparedResponse>(&started))
+        return std::move(*response);
+    const auto playback = std::get<AdHocPlaybackStarted>(started);
+    if (operation)
+        operation->setSuccess();
+    if (span) {
+        span->setAttribute("exchange.animation.id", animation->id);
+        span->setSuccess();
+    }
+    return PreparedResponse::json(200, api::jsonToString(api::statusResponseToJson(api::makeStatusResponse(
+                                           200,
+                                           fmt::format("Replaying {} ({:.1f}s) for {} creature(s) on universe {}",
+                                                       label, static_cast<double>(exchange.duration_ms) / 1000.0,
+                                                       playback.creatureCount, playback.universe),
+                                           api::STATUS_OK, playback.sessionId))));
 }
 
 } // namespace creatures::transport

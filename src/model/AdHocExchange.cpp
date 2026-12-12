@@ -44,15 +44,18 @@ nlohmann::json adHocExchangeToJson(const AdHocExchange &exchange) {
         json["participants"] = std::move(participants);
     if (!exchange.stage_id.empty())
         json["stage_id"] = exchange.stage_id;
+    // Absent, never null or "", until the stitched animation exists (#289).
+    if (!exchange.animation_id.empty())
+        json["animation_id"] = exchange.animation_id;
     return json;
 }
 
 Result<AdHocExchange> adHocExchangeFromJson(const nlohmann::json &json) {
     constexpr std::string_view path = "ad-hoc exchange";
-    auto fields = json_codec::rejectUnknownFields(json, path,
-                                                  {"_id", "created_at", "session_id", "creature_id", "creature_name",
-                                                   "status", "title", "transcript", "sound_file", "duration_ms",
-                                                   "finished_at_ms", "parts", "participants", "stage_id"});
+    auto fields = json_codec::rejectUnknownFields(
+        json, path,
+        {"_id", "created_at", "session_id", "creature_id", "creature_name", "status", "title", "transcript",
+         "sound_file", "duration_ms", "finished_at_ms", "parts", "participants", "stage_id", "animation_id"});
     if (!fields.isSuccess())
         return Result<AdHocExchange>{fields.getError().value()};
 
@@ -66,6 +69,7 @@ Result<AdHocExchange> adHocExchangeFromJson(const nlohmann::json &json) {
     auto duration = json_codec::optionalUnsigned<uint64_t>(json, path, "duration_ms");
     auto finishedAt = json_codec::optionalInt64(json, path, "finished_at_ms", 0);
     auto stageId = json_codec::optionalString(json, path, "stage_id", 36, true);
+    auto exchangeAnimationId = json_codec::optionalString(json, path, "animation_id", 36);
     if (!sessionId.isSuccess())
         return Result<AdHocExchange>{sessionId.getError().value()};
     if (!creatureId.isSuccess())
@@ -92,6 +96,10 @@ Result<AdHocExchange> adHocExchangeFromJson(const nlohmann::json &json) {
         return Result<AdHocExchange>{stageId.getError().value()};
     if (const auto stageValue = stageId.getValue()->value_or(""); !stageValue.empty() && !isUuidShape(stageValue))
         return json_codec::invalid<AdHocExchange>("ad-hoc exchange.stage_id must be a UUID");
+    if (!exchangeAnimationId.isSuccess())
+        return Result<AdHocExchange>{exchangeAnimationId.getError().value()};
+    if (const auto value = exchangeAnimationId.getValue().value(); value.has_value() && !isUuidShape(*value))
+        return json_codec::invalid<AdHocExchange>("ad-hoc exchange.animation_id must be a UUID");
 
     const auto statusValue = status.getValue()->value_or(EXCHANGE_STATUS_STREAMING);
     if (statusValue != EXCHANGE_STATUS_STREAMING && statusValue != EXCHANGE_STATUS_READY &&
@@ -111,6 +119,7 @@ Result<AdHocExchange> adHocExchangeFromJson(const nlohmann::json &json) {
     exchange.duration_ms = duration.getValue()->value_or(0);
     exchange.finished_at_ms = finishedAt.getValue()->value_or(0);
     exchange.stage_id = stageId.getValue()->value_or("");
+    exchange.animation_id = exchangeAnimationId.getValue()->value_or("");
 
     if (json.contains("participants")) {
         auto participantsResult =

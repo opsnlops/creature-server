@@ -13,14 +13,14 @@ TEST(ApiDocumentation, ProducesAParseableOpenApiCatalog) {
     EXPECT_TRUE(document.at("paths").contains("/api/v1/health"));
     EXPECT_TRUE(document.at("paths").contains("/api/docs"));
     EXPECT_TRUE(document.at("paths").contains("/api/openapi.json"));
-    EXPECT_EQ(document.at("paths").size(), 107);
+    EXPECT_EQ(document.at("paths").size(), 108);
 
     std::size_t operationCount = 0;
     for (const auto &[path, operations] : document.at("paths").items()) {
         static_cast<void>(path);
         operationCount += operations.size();
     }
-    EXPECT_EQ(operationCount, 126);
+    EXPECT_EQ(operationCount, 127);
 
     // Every operation carries its own documentation from the manifest, not
     // just the handler name, and the readable tag groups survived the port.

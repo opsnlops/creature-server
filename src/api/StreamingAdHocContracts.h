@@ -124,6 +124,19 @@ inline Result<StreamingAdHocFinishRequest> streamingAdHocFinishRequestFromJson(c
     return Result<StreamingAdHocFinishRequest>{{sessionId.getValue().value()}};
 }
 
+/// POST /animation/ad-hoc-stream/exchange/{sessionId}/play (issue #289). It
+/// takes no options: the replay only ever takes over idle creatures, so there
+/// is no playlist for it to interrupt or resume. An empty body or {} is
+/// accepted; any field is rejected so a typo or a stale client is loud.
+struct ExchangeReplayRequest {};
+
+inline Result<ExchangeReplayRequest> exchangeReplayRequestFromJson(const nlohmann::json &json) {
+    auto fields = json_codec::rejectUnknownFields(json, "exchange replay request", {});
+    if (!fields.isSuccess())
+        return Result<ExchangeReplayRequest>{fields.getError().value()};
+    return Result<ExchangeReplayRequest>{ExchangeReplayRequest{}};
+}
+
 inline Result<int> adHocExchangeLimitFromString(std::string_view value) {
     if (value.empty())
         return json_codec::invalid<int>("limit must be an integer");
@@ -198,6 +211,10 @@ inline nlohmann::json adHocExchangeResponseToJson(const AdHocExchange &exchange,
                            {"parts", std::move(parts)}};
     if (!exchange.stage_id.empty())
         json["stage_id"] = canonicalUuidForWire(exchange.stage_id);
+    // The stitched whole-exchange animation (#289). Absent until one exists;
+    // POST .../exchange/{sessionId}/play builds it on demand for older records.
+    if (!exchange.animation_id.empty())
+        json["animation_id"] = canonicalUuidForWire(exchange.animation_id);
     if (finishedAt)
         json["finished_at"] = *finishedAt;
     return json;

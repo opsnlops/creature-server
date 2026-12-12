@@ -120,5 +120,26 @@ TEST(StreamingAdHocContracts, ExchangeResponseCarriesTheWholeCastOfAStreamedDial
     EXPECT_EQ(json["parts"][1]["creature_name"], "Mango");
 }
 
+TEST(StreamingAdHocContracts, ExchangeResponseCarriesTheReplayAnimationOnlyWhenItExists) {
+    AdHocExchange exchange;
+    exchange.session_id = SESSION_ID;
+    exchange.creature_id = CREATURE_ID;
+    exchange.creature_name = "Beaky";
+    EXPECT_FALSE(adHocExchangeResponseToJson(exchange, "2026-12-12T12:00:00Z", std::nullopt).contains("animation_id"));
+
+    exchange.animation_id = "ABCDEF12-3456-4ABC-8DEF-1234567890AF";
+    const auto json = adHocExchangeResponseToJson(exchange, "2026-12-12T12:00:00Z", std::nullopt);
+    EXPECT_EQ(json["animation_id"], "abcdef12-3456-4abc-8def-1234567890af");
+}
+
+TEST(StreamingAdHocContracts, ExchangeReplayRequestTakesNoOptions) {
+    EXPECT_TRUE(exchangeReplayRequestFromJson(nlohmann::json::object()).isSuccess());
+    // resume_playlist means nothing to a replay that only takes over idle
+    // creatures, so it is refused rather than silently ignored.
+    EXPECT_FALSE(exchangeReplayRequestFromJson({{"resume_playlist", true}}).isSuccess());
+    EXPECT_FALSE(exchangeReplayRequestFromJson(nlohmann::json::array()).isSuccess());
+    EXPECT_FALSE(exchangeReplayRequestFromJson(nlohmann::json(nullptr)).isSuccess());
+}
+
 } // namespace
 } // namespace creatures::api
