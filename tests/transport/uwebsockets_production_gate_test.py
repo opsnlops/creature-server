@@ -510,6 +510,7 @@ def contract_snapshot(server: ProductionServer) -> dict[str, dict[str, object]]:
         ("GET", "/api/v1/animation/dialog/preview/share/not-a-hash/take.mp3", "bad-key", None, None),
         ("GET", "/api/v1/sound/mp3/take.wav", "wrong-extension", None, None),
         ("GET", "/api/v1/sound/shareable/take.wav", "wrong-extension", None, None),
+        ("GET", "/api/v1/sound/wav/take.mp3", "wrong-extension", None, None),
         ("GET", "/api/v1/sound/bad%20name.wav", "unsafe-name", None, None),
         ("GET", "/api/v1/sound/provenance/bad%20name.wav", "unsafe-name", None, None),
         ("GET", "/api/v1/sound/bad%20name.wav/metadata", "unsafe-name", None, None),

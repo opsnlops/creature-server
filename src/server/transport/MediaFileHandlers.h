@@ -15,7 +15,7 @@ namespace creatures::transport {
 /**
  * File and rendition routes. Large source WAVs come back as a streamed
  * `FilePayload` so neither the application worker nor the loop ever holds a
- * whole file in memory; encoded renditions (MP3/Ogg, a few MB) are produced
+ * whole file in memory; encoded renditions (MP3/Ogg, a few MB; mono WAV, ~6 MB a minute) are produced
  * in memory exactly as the oat++ controllers did.
  */
 
@@ -25,7 +25,8 @@ PreparedResponse getSoundFile(const std::string &filename, const std::shared_ptr
 /// GET /api/v1/sound/ad-hoc/{filename} — ad-hoc store, streamed as an attachment.
 PreparedResponse getAdHocSoundFile(const std::string &filename, const std::shared_ptr<OperationSpan> &span);
 
-/// GET /api/v1/sound/mp3/{stem}.mp3 and /api/v1/sound/shareable/{stem}.ogg.
+/// GET /api/v1/sound/mp3/{stem}.mp3, /api/v1/sound/shareable/{stem}.ogg and
+/// /api/v1/sound/wav/{stem}.wav (mono downmix, #287).
 PreparedResponse renderSoundRendition(const std::string &filename, ws::SoundRenditionFormat format,
                                       const std::shared_ptr<OperationSpan> &span);
 

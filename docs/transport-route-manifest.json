@@ -1,6 +1,6 @@
 {
   "description": "Frozen public HTTP and WebSocket route surface served by UWebSocketsServer.cpp. Documentation fields feed /api/openapi.json and the API browser.",
-  "route_count": 125,
+  "route_count": 126,
   "routes": [
     {
       "method": "GET",
@@ -2511,6 +2511,35 @@
       "responses": {
         "200": [
           "audio/ogg"
+        ],
+        "403": [
+          "application/json; charset=utf-8"
+        ],
+        "404": [
+          "application/json; charset=utf-8"
+        ],
+        "422": [
+          "application/json; charset=utf-8"
+        ],
+        "500": [
+          "application/json; charset=utf-8"
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/sound/wav/{filename}",
+      "handler": "getSoundMonoWav",
+      "controller": "SoundController",
+      "source": "src/server/transport/UWebSocketsServer.cpp",
+      "summary": "Download a stored sound as a mono WAV (the server's own downmix)",
+      "description": "Addressed as '{stem}.wav', like the MP3 and Ogg renditions: the server resolves the source WAV '{stem}.wav' (permanent store first, with a recursive basename search so dialog/ renders resolve, then the ad-hoc store) and returns the same mono downmix the MP3 and Ogg renditions encode (dialog/BGM gains plus the limiter), as lossless 16-bit PCM at the source's sample rate (48 kHz), never resampled. The source's iXML provenance is carried into the mono file, with the animation document's title as a fallback; its TRACK_LIST describes the one mixed channel rather than the source's 17 lanes. Permanent-store renditions are cacheable (immutable); ad-hoc ones are no-store. A name not ending in '.wav' is 422 InvalidRenditionName (issue #287).",
+      "tags": [
+        "Sounds"
+      ],
+      "responses": {
+        "200": [
+          "audio/wav"
         ],
         "403": [
           "application/json; charset=utf-8"

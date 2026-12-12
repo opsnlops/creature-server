@@ -54,6 +54,24 @@ std::string mimeTypeFor(const std::string &filename) {
     return "application/octet-stream";
 }
 
+/// The name and URL extension of each sound rendition route (#287).
+struct RenditionNaming {
+    const char *formatName;
+    const char *extension;
+};
+
+RenditionNaming renditionNaming(const ws::SoundRenditionFormat format) {
+    switch (format) {
+    case ws::SoundRenditionFormat::Mp3:
+        return {"mp3", ".mp3"};
+    case ws::SoundRenditionFormat::OggOpus:
+        return {"ogg", ".ogg"};
+    case ws::SoundRenditionFormat::Wav:
+        return {"wav", ".wav"};
+    }
+    return {"ogg", ".ogg"};
+}
+
 std::string attachment(const std::string &name) { return "attachment; filename=\"" + name + "\""; }
 
 std::string bytesToString(const std::vector<uint8_t> &bytes) {
@@ -126,9 +144,9 @@ PreparedResponse getAdHocSoundFile(const std::string &filename, const std::share
 
 PreparedResponse renderSoundRendition(const std::string &filename, const ws::SoundRenditionFormat format,
                                       const std::shared_ptr<OperationSpan> &span) {
-    const bool mp3 = format == ws::SoundRenditionFormat::Mp3;
-    const std::string formatName = mp3 ? "mp3" : "ogg";
-    const std::string extension = mp3 ? ".mp3" : ".ogg";
+    const auto naming = renditionNaming(format);
+    const std::string formatName = naming.formatName;
+    const std::string extension = naming.extension;
 
     const auto safe = sanitizeSoundFilename(filename);
     if (!safe.isSuccess()) {
@@ -151,6 +169,8 @@ PreparedResponse renderSoundRendition(const std::string &filename, const ws::Sou
     }
 
     // The source can only be a WAV (loadWavAsMono), so it's exactly '{stem}.wav'.
+    // For the mono WAV rendition (#287) that's also the requested name: the
+    // route segment, not the filename, says "downmix this".
     const std::string sourceWav = stem + ".wav";
     ws::SoundService service;
     const auto resolvedResult = service.resolveSoundPath(sourceWav, span);

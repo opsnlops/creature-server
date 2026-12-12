@@ -105,6 +105,9 @@ def check_error_shapes(server: ProductionServer) -> None:
     code, _, body = contract.http_request(server.config, "GET", "/api/v1/sound/mp3/wrong-extension.wav")
     require(code == 422, f"mp3 rendition with wrong extension returned {code}: {body[:200]!r}")
 
+    code, _, body = contract.http_request(server.config, "GET", "/api/v1/sound/wav/wrong-extension.mp3")
+    require(code == 422, f"mono wav rendition with wrong extension returned {code}: {body[:200]!r}")
+
 
 def check_abort_mid_stream(server: ProductionServer, name: str, payload: bytes) -> None:
     path = "/api/v1/sound/" + urllib.parse.quote(name, safe="")
