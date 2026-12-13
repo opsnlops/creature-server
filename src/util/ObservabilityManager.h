@@ -157,6 +157,9 @@ class ObservabilityManager {
     [[nodiscard]] bool isInitialized() const { return initialized_; }
 
   private:
+    // Allow the event-loop test to supply an in-memory tracer without starting OTLP.
+    friend class EventLoopTracingTest;
+
     // Tracing members
     opentelemetry::nostd::shared_ptr<opentelemetry::trace::Tracer> tracer_;
 

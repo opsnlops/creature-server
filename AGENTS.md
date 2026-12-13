@@ -307,7 +307,7 @@ POST   /api/v1/fixture/{fixtureId}/live                      body: {values: [{ch
 The server implements intelligent selective tracing for the high-frequency event loop to provide error visibility while controlling observability costs:
 
 **Key Features:**
-- **Selective Sampling**: Configurable sampling rate for normal event loop frames (default: 0.1% = 1 in 1000)
+- **Selective Sampling**: Configurable sampling rate for normal event loop frames (default: 0.005% = 1 in 20,000)
 - **Error-First Export**: All errors and exceptions are always traced regardless of sampling rate
 - **Smart Export Logic**: Only exports traces when errors occur or random sampling criteria met
 - **Rich Telemetry**: Frame numbers, events processed, queue sizes, timing data
@@ -315,16 +315,16 @@ The server implements intelligent selective tracing for the high-frequency event
 **Configuration:**
 - **Environment Variable**: `EVENT_LOOP_TRACE_SAMPLING` (0.0 to 1.0)
 - **Command Line**: `--event-loop-trace-sampling 0.01` (for 1% sampling)
-- **Default**: 0.001 (0.1% sampling rate)
+- **Default**: 0.00005 (0.005% sampling rate)
 
 **Implementation:**
 - **Class**: `SamplingSpan` provides conditional export logic
 - **Integration**: Event loop creates sampling spans for each frame iteration
 - **Export Control**: Spans marked with sampling metadata for filtering in Honeycomb
-- **Error Detection**: Automatic promotion to always-export on exceptions
+- **Error Detection**: Automatic promotion on returned errors and thrown exceptions
 
 **Cost Benefits:**
-- **Volume Reduction**: 99.9% reduction in normal trace volume
+- **Volume Reduction**: 99.995% reduction in normal trace volume
 - **Error Coverage**: 100% of errors and exceptions captured
 - **Performance**: Minimal overhead (~1μs per frame for sampling decision)
 - **Honeycomb Cost**: Dramatic reduction in trace ingestion costs
@@ -422,7 +422,7 @@ Launch the `honeycomb:instrumentation-advisor` subagent. Brief it with:
 
 - The commit range under review.
 - The location of the project's instrumentation wrappers (`ObservabilityManager::createRequestSpan` / `createOperationSpan` / `createChildOperationSpan` / `createSamplingSpan`) and the existing **Creature subsystem as the gold-standard baseline** to compare against (`src/server/ws/controller/CreatureController.h`, `src/server/creature/{helpers,upsert,get,getall}.cpp`, `src/server/ws/service/CreatureService.cpp`).
-- High-frequency code paths and whether they should use the `SamplingSpan` infrastructure (see "Event Loop Tracing System" section). Default sampling rate: `0.0005` (0.05%).
+- High-frequency code paths and whether they should use the `SamplingSpan` infrastructure (see "Event Loop Tracing System" section). Normal event loop frames use `0.00005` (0.005%). WebSocket and playback samples use `0.0005` (0.05%).
 
 Things the reviewer should actively probe:
 - **Span coverage** — every REST endpoint has a request span; every service method has an operation span; every DB call has a child span. Critical untraced paths flagged.

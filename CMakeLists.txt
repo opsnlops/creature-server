@@ -1255,6 +1255,25 @@ set_property(TARGET creature-server-test PROPERTY FOLDER "tests")
 include(GoogleTest)
 gtest_discover_tests(creature-server-test)
 
+# The main test binary replaces both the loop and SamplingSpan with no-ops.
+# Exercise the real implementations without sending anything over the network.
+add_executable(event-loop-tracing-test
+        tests/server/EventLoopTracing_test.cpp
+        src/server/eventloop/eventloop.cpp
+        src/server/config/Configuration.cpp
+        src/server/config/MongoUri.cpp
+        src/server/metrics/counters.cpp
+        src/server/sensors/SensorDataCache.cpp
+        src/util/ObservabilityManager.cpp
+        src/util/environment.cpp
+)
+target_link_libraries(event-loop-tracing-test PRIVATE
+        gtest_main spdlog::spdlog nlohmann_json::nlohmann_json creature::thread
+        opentelemetry_exporter_in_memory opentelemetry_exporter_otlp_http
+        opentelemetry_exporter_otlp_http_metric opentelemetry_metrics
+)
+gtest_discover_tests(event-loop-tracing-test PROPERTIES TIMEOUT 10)
+
 endif() # EXISTS tests/server/TestGlobals.cpp
 
 # where to find our CMake modules
