@@ -10,6 +10,7 @@
 #include <chrono>
 #include <memory>
 #include <thread>
+#include <typeinfo>
 
 #include "spdlog/spdlog.h"
 
@@ -49,7 +50,7 @@ void EventLoop::run() {
     while (!stop_requested.load()) {
 
         // Create a sampling span for this event loop iteration
-        // Use configured sampling rate (default 0.1% = 1 in 1000 frames)
+        // Failures promote an unsampled frame, even at a configured rate of zero.
         auto samplingRate = config ? config->getEventLoopTraceSampling() : DEFAULT_EVENT_LOOP_TRACE_SAMPLING;
         auto frameSpan = observability ? observability->createSamplingSpan("eventloop.frame", samplingRate) : nullptr;
 
@@ -70,8 +71,29 @@ void EventLoop::run() {
 
         // Process the events for this frame, if any, keeping the queue locked as short as possible.
         uint32_t eventsProcessedThisFrame = 0;
-        std::string eventErrorMessage;
-        bool frameHadError = false;
+        uint32_t failures = 0;
+        uint32_t thrown = 0;
+        // The frame itself carries the first failure. Keep subsequent failures
+        // individually, without duplicating the first as another exported event.
+        // Returned error text can contain absolute paths. Leave it with the
+        // operation that produced it and identify the event and code here.
+        auto recordFailure = [&](const Event &event, const char *kind, ServerError::Code code) {
+            ++failures;
+            if (!frameSpan) {
+                return;
+            }
+            const auto *type = typeid(event).name();
+            if (failures == 1) {
+                frameSpan->setError("Event processing failed");
+                frameSpan->setAttribute("event.failure.kind", kind);
+                frameSpan->setAttribute("event.type", type);
+                frameSpan->setAttribute("error.code", static_cast<int64_t>(code));
+            } else if (auto *span = frameSpan->getSpan()) {
+                span->AddEvent(
+                    "event.failed",
+                    {{"error.code", static_cast<int64_t>(code)}, {"event.type", type}, {"event.failure.kind", kind}});
+            }
+        };
 
         while (true) {
             std::shared_ptr<Event> event;
@@ -89,38 +111,35 @@ void EventLoop::run() {
 
             // Run the event in a try/catch, in case something happens. I don't want one bad event
             // to bring down the system. I want it to log and keep on going.
+            if (!event) {
+                continue;
+            }
             try {
-
-                if (event) {
-                    event->execute();
-                    if (metrics) {
-                        metrics->incrementEventsProcessed();
-                    }
-                    eventsProcessedThisFrame++;
+                const auto result = event->execute();
+                if (!result.isSuccess()) {
+                    recordFailure(*event, "result", result.getError()->getCode());
                 }
-
-            } catch (const std::runtime_error &e) {
-                frameHadError = true;
-                eventErrorMessage = e.what();
-                const auto processedEvents = metrics ? metrics->getEventsProcessed() : 0;
-                critical("An unhandled runtime error occurred on event {}: {}", processedEvents, e.what());
-                if (frameSpan)
-                    frameSpan->recordException(e);
+                if (metrics) {
+                    metrics->incrementEventsProcessed();
+                }
+                eventsProcessedThisFrame++;
             } catch (const std::exception &e) {
-                frameHadError = true;
-                eventErrorMessage = e.what();
-                const auto processedEvents = metrics ? metrics->getEventsProcessed() : 0;
-                critical("An unhandled exception was thrown on event {}: {}", processedEvents, e.what());
-                if (frameSpan)
-                    frameSpan->recordException(e);
-            } catch (...) {
-                frameHadError = true;
-                eventErrorMessage = "Unknown error";
-                const auto processedEvents = metrics ? metrics->getEventsProcessed() : 0;
-                critical("An unknown error occurred on event {}!", processedEvents);
+                ++thrown;
+                ++failures;
+                critical("An unhandled exception was thrown on frame {}: {}", currentFrame, e.what());
                 if (frameSpan) {
-                    frameSpan->setError("Unknown exception occurred during event processing");
+                    frameSpan->recordException(e);
+                    if (failures == 1) {
+                        const auto &failedEvent = *event;
+                        frameSpan->setAttribute("event.type", typeid(failedEvent).name());
+                        frameSpan->setAttribute("event.failure.kind", "exception");
+                        frameSpan->setAttribute("error.message", std::string(e.what()));
+                    }
                 }
+            } catch (...) {
+                ++thrown;
+                critical("An unknown error occurred on frame {}!", currentFrame);
+                recordFailure(*event, "unknown_exception", ServerError::InternalError);
             }
         }
 
@@ -129,8 +148,9 @@ void EventLoop::run() {
             frameSpan->setAttribute("events.processed", static_cast<int64_t>(eventsProcessedThisFrame));
             frameSpan->setAttribute("queue.size", static_cast<int64_t>(getQueueSize()));
 
-            if (frameHadError) {
-                frameSpan->setError("Event processing error: " + eventErrorMessage);
+            if (failures != 0) {
+                frameSpan->setAttribute("events.failed", static_cast<int64_t>(failures));
+                frameSpan->setAttribute("events.attempted", static_cast<int64_t>(eventsProcessedThisFrame + thrown));
             } else {
                 frameSpan->setSuccess();
             }

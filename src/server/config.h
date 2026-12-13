@@ -167,7 +167,7 @@
 // This controls what percentage of normal event loop frames get traced
 // Errors and exceptions are always traced regardless of this setting
 #define EVENT_LOOP_TRACE_SAMPLING_ENV "EVENT_LOOP_TRACE_SAMPLING"
-#define DEFAULT_EVENT_LOOP_TRACE_SAMPLING 0.0005 // 0.05% = 5 in 10000 frames
+#define DEFAULT_EVENT_LOOP_TRACE_SAMPLING 0.00005 // 0.005% = 1 in 20,000 healthy frames
 
 // RTP Fragmentation - useful for WiFi and networks without jumbo frame support
 
