@@ -43,6 +43,51 @@ SpeechTrackInput baseInput(std::span<const uint8_t> mouthBytes, std::size_t mout
 
 } // namespace
 
+TEST(SpeechTrackBuilder, SummaryCountsBuiltTracksAndPreservesEarlierGazeDecisions) {
+    SpeechTrackSummary summary;
+    GazeTrack first;
+    first.speaker.planned = 2;
+    first.speaker.cancelledPending = 1;
+    first.panBytes = {40, 50};
+    first.panSlot = 1;
+    first.elevationBytes = {60, 70};
+    first.elevationSlot = 7; // invalid on a six-byte frame
+    auto speaker = baseInput({}, 0, 2);
+    speaker.setGaze(first);
+    const auto a = buildSpeechTrack(speaker);
+    ASSERT_TRUE(a.isSuccess());
+    summary.add(*a.getValue(), first);
+
+    GazeTrack second;
+    second.speaker.planned = 1;
+    second.speaker.alreadyTargeted = 3;
+    second.speaker.tooLate = 1;
+    second.elevationBytes = {80, 90};
+    second.elevationSlot = 2;
+    second.cockBytes = {100, 110};
+    second.cockSlot = 3;
+    auto listener = baseInput({}, 7, 2);
+    listener.setGaze(second);
+    SpeechTrackOptions options;
+    options.dialogIdleMode = true;
+    options.idleFrames = baseFramesABC();
+    const auto b = buildSpeechTrack(listener, options);
+    ASSERT_TRUE(b.isSuccess());
+    summary.add(*b.getValue(), second);
+
+    EXPECT_EQ(summary.tracks, 2);
+    EXPECT_EQ(summary.panTracks, 1);
+    EXPECT_EQ(summary.elevationTracks, 1);
+    EXPECT_EQ(summary.cockEligibleTracks, 1);
+    EXPECT_EQ(summary.speakingFrames, 2);
+    EXPECT_EQ(summary.idleTracks, 1);
+    EXPECT_EQ(summary.invalidMouthSlots, 1);
+    EXPECT_EQ(summary.speaker.planned, 3);
+    EXPECT_EQ(summary.speaker.cancelledPending, 1);
+    EXPECT_EQ(summary.speaker.alreadyTargeted, 3);
+    EXPECT_EQ(summary.speaker.tooLate, 1);
+}
+
 // =============================================================================
 // The Beaky-chest regression. mouth_slot=7 on width-6 base frames must NOT
 // crash. Mouth byte is silently dropped; body frames cycle as normal. This

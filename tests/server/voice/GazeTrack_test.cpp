@@ -105,6 +105,10 @@ float relativePan(const GazeGeometry &from, const GazeGeometry &to) {
     return creatures::normalizeDegrees(bearingDegrees(from.x, from.z, to.x, to.z) - from.yaw);
 }
 
+int panByteToward(const GazeGeometry &from, const GazeGeometry &to) {
+    return angleToByte(*from.pan, softClip(relativePan(from, to), from.pan->centre(), from.pan->range()));
+}
+
 float elevationTo(const GazeGeometry &from, const GazeGeometry &to) {
     return elevationDegrees(from.x, from.y, from.z, to.x, to.y, to.z);
 }
@@ -325,11 +329,9 @@ TEST(MainstageRegressionTest, PanIsNotPinnedToARail) {
             if (target.creatureId == self.creatureId) {
                 continue;
             }
-            bytes.push_back(
-                angleToByte(*self.pan, softClip(relativePan(self, target), self.pan->centre(), self.pan->range())));
+            bytes.push_back(panByteToward(self, target));
         }
-        bytes.push_back(
-            angleToByte(*self.pan, softClip(relativePan(self, listener), self.pan->centre(), self.pan->range())));
+        bytes.push_back(panByteToward(self, listener));
 
         for (const auto b : bytes) {
             EXPECT_GT(b, 8) << self.creatureId << " is jammed against the low rail";
@@ -465,14 +467,11 @@ TEST(GazeGeometryTest, ElevationDisambiguatesTargetsFarBetterThanPan) {
     const auto a = creatureA();
     const auto b = creatureB();
 
-    const auto panAt = [&](const GazeGeometry &target) {
-        return angleToByte(*c.pan, softClip(relativePan(c, target), c.pan->centre(), c.pan->range()));
-    };
     const auto elevationAt = [&](const GazeGeometry &target) {
         return angleToByte(*c.elevation, softClip(elevationTo(c, target), c.elevation->centre(), c.elevation->range()));
     };
 
-    const int panSpread = std::abs(static_cast<int>(panAt(a)) - static_cast<int>(panAt(b)));
+    const int panSpread = std::abs(panByteToward(c, a) - panByteToward(c, b));
     const int elevationSpread = std::abs(static_cast<int>(elevationAt(a)) - static_cast<int>(elevationAt(b)));
 
     EXPECT_LT(panSpread, 10) << "pan should be nearly degenerate between neighbours";
@@ -771,30 +770,86 @@ TEST(GazeTrackTest, OvershootNeverWrapsAround) {
 // ---------------------------------------------------------------------------
 
 TEST(GazeTrackTest, ASpeakerPlaysToTheAudienceNotToTheOtherCreature) {
-    // B speaks first, then A. While A is speaking it must aim at the listener
-    // at the origin, NOT back at B.
-    const auto self = creatureA();
-    const auto other = creatureB();
+    // On Mainstage, Beaky facing the listener is visibly different from
+    // both looking at Mango and returning to neutral.
+    const auto self = mainstageBeaky();
+    const auto other = mainstageMango();
     std::mt19937 rng(11);
     GazeOptions options;
     options.ignoreTurnChance = 0.0f;
-    options.neutralReturnHoldMs = 1000000; // isolate from the settle
-    const std::vector<SpeakerSpan> scene{SpeakerSpan{0, 100, "B"}, SpeakerSpan{140, 400, "A"}};
+    options.panDriftDegrees = options.elevationDriftDegrees = 0.0f;
+    const std::vector<SpeakerSpan> scene{{0, 100, other.creatureId}, {140, 400, self.creatureId}};
 
     const auto track = buildGazeTrack(self, {other}, scene, 400, 20, rng, options);
     ASSERT_EQ(track.panBytes.size(), 400u);
 
     GazeGeometry listener;
     listener.x = listener.y = listener.z = 0.0f;
-    const int towardListener =
-        angleToByte(*self.pan, softClip(relativePan(self, listener), self.pan->centre(), self.pan->range()));
-    const int towardB =
-        angleToByte(*self.pan, softClip(relativePan(self, other), self.pan->centre(), self.pan->range()));
-    ASSERT_GT(std::abs(towardListener - towardB), 20) << "fixture can't distinguish the two targets";
+    const int towardListener = panByteToward(self, listener);
+    const int towardMango = panByteToward(self, other);
+    ASSERT_GT(towardListener - towardMango, 20);
 
-    const int settled = track.panBytes[399];
-    EXPECT_LT(std::abs(settled - towardListener), 12) << "speaker should be addressing the audience";
-    EXPECT_GT(std::abs(settled - towardB), 20) << "speaker should NOT be aimed at the other creature";
+    // Start from the listening pose and ease away before even the minimum
+    // listener reaction delay. Check the destination well before the tail settle.
+    ASSERT_EQ(track.elevationBytes.size(), 400u);
+    ASSERT_EQ(track.panBytes[140], towardMango);
+    EXPECT_EQ(track.speaker.planned, 1);
+    EXPECT_EQ(track.speaker.alreadyTargeted, 0);
+    EXPECT_GT(track.panBytes[145], towardMango);
+    EXPECT_LT(track.panBytes[145], towardListener);
+    EXPECT_EQ(track.panBytes[200], towardListener);
+    EXPECT_NE(track.elevationBytes[140], track.elevationBytes[0]);
+    EXPECT_EQ(track.elevationBytes[200], track.elevationBytes[0]);
+}
+
+TEST(GazeTrackTest, ReplyBeforeListenerReactionCancelsTheTurnWithoutATwitch) {
+    std::mt19937 rng(11);
+    GazeOptions options;
+    options.panDriftDegrees = options.elevationDriftDegrees = 0.0f;
+    options.ignoreTurnChance = 0.0f;
+    // A replies after 100 ms, before even the shortest listener delay.
+    const auto track = buildGazeTrack(creatureA(), {creatureB()}, {{0, 5, "B"}, {5, 200, "A"}}, 200, 20, rng, options);
+    EXPECT_EQ(track.speaker.cancelledPending, 1);
+    EXPECT_EQ(track.speaker.planned, 0);
+    EXPECT_EQ(track.speaker.alreadyTargeted, 0);
+    ASSERT_EQ(track.panBytes.size(), 200u);
+    ASSERT_EQ(track.elevationBytes.size(), 200u);
+    for (std::size_t f = 5; f < 100; ++f) {
+        EXPECT_EQ(track.panBytes[f], track.panBytes[0]) << "frame " << f;
+        EXPECT_EQ(track.elevationBytes[f], track.elevationBytes[0]) << "frame " << f;
+    }
+}
+
+TEST(GazeTrackTest, DistinguishesOpeningPoseFromLateReplyDuringWindDown) {
+    std::mt19937 rng(7);
+    GazeOptions options;
+    options.ignoreTurnChance = 0.0f;
+    const std::vector<SpeakerSpan> turns{{0, 40, "A"}, {40, 180, "B"}, {180, 200, "A"}};
+    const auto track = buildGazeTrack(creatureA(), {creatureB()}, turns, 200, 20, rng, options);
+    EXPECT_EQ(track.speaker.alreadyTargeted, 1);
+    EXPECT_EQ(track.speaker.tooLate, 1);
+    EXPECT_EQ(track.speaker.planned, 0);
+    EXPECT_EQ(track.speaker.cancelledPending, 0);
+}
+
+TEST(GazeTrackTest, MissingPanAxisCannotCountAsASpeakerReturn) {
+    auto self = creatureA();
+    self.pan.reset();
+    std::mt19937 rng(9);
+    GazeOptions options;
+    options.ignoreTurnChance = 0.0f;
+    options.minReactionMs = options.maxReactionMs = 0;
+    options.minPanTravelMs = options.maxPanTravelMs = 400;
+    options.elevationTravelScaleMin = options.elevationTravelScaleMax = 0.5f;
+    options.settleMs = 100;
+    // B is level with the audience. The listening tilt changes, but the
+    // elevation has settled by the time the absent pan would reach its peak.
+    auto other = creatureB();
+    self.y = other.y = 0.0f;
+    options.chanceOfCock = 1.0f;
+    const auto track = buildGazeTrack(self, {other}, {{0, 20, "B"}, {20, 200, "A"}}, 200, 20, rng, options);
+    EXPECT_EQ(track.speaker.alreadyTargeted, 1);
+    EXPECT_EQ(track.speaker.planned, 0);
 }
 
 TEST(GazeTrackTest, HeadsSettleToNeutralOnceTheFloorGoesQuiet) {
@@ -984,6 +1039,34 @@ TEST(GazeContinuityTest, ASweepStraddlingATurnBoundaryKeepsGoing) {
         EXPECT_LE(std::abs(static_cast<int>(second.panBytes[f]) - static_cast<int>(second.panBytes[f - 1])), 12)
             << "frame " << f << " jumped mid-sweep";
     }
+}
+
+TEST(GazeContinuityTest, AListenerCanIgnoreOtherTurnsButNeverItsOwn) {
+    const auto self = creatureA();
+    std::mt19937 rng(11);
+    GazeContinuity continuity;
+    GazeOptions options;
+    options.panDriftDegrees = options.elevationDriftDegrees = 0.0f;
+    options.ignoreTurnChance = 0.0f;
+    const auto listening = buildGazeTrack(self, {creatureB()}, {{0, 100, "B"}}, 100, 20, rng, options, &continuity);
+    ASSERT_EQ(listening.panBytes.size(), 100u);
+    ASSERT_EQ(listening.elevationBytes.size(), 100u);
+    ASSERT_NE(listening.panBytes.back(), listening.panBytes.front());
+    ASSERT_NE(listening.elevationBytes.back(), listening.elevationBytes.front());
+
+    // Force the skip draw to succeed on the reply, independently of the
+    // platform's random distribution implementation.
+    options.ignoreTurnChance = 1.0f;
+    const auto reply = buildGazeTrack(self, {creatureB()}, {{0, 100, "A"}}, 100, 20, rng, options, &continuity);
+    ASSERT_EQ(reply.panBytes.size(), 100u);
+    ASSERT_EQ(reply.elevationBytes.size(), 100u);
+    EXPECT_EQ(listening.speaker.planned, 0);
+    EXPECT_EQ(reply.speaker.planned, 1);
+    EXPECT_EQ(reply.speaker.tooLate, 0);
+    EXPECT_EQ(reply.panBytes.front(), listening.panBytes.back());
+    EXPECT_EQ(reply.elevationBytes.front(), listening.elevationBytes.back());
+    EXPECT_EQ(reply.panBytes.back(), listening.panBytes.front());
+    EXPECT_EQ(reply.elevationBytes.back(), listening.elevationBytes.front());
 }
 
 TEST(GazeContinuityTest, ASpeakerTurnAimsAtTheAudienceThenAListenerTurnAimsAtTheSpeaker) {

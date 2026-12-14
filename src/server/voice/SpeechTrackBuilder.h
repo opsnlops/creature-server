@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "GazeTrack.h"
 #include "model/Creature.h"
 #include "model/Track.h"
 #include "server/database.h"
@@ -119,6 +120,17 @@ struct SpeechTrackInput {
     std::size_t gazePanSlot{0};
     std::size_t gazeElevationSlot{0};
     std::size_t gazeCockSlot{0};
+
+    // The owner keeps the streams alive until buildSpeechTrack returns.
+    void setGaze(const GazeTrack &gaze) {
+        gazePanBytes = gaze.panBytes;
+        gazeElevationBytes = gaze.elevationBytes;
+        gazeCockBytes = gaze.cockBytes;
+        gazePanSlot = gaze.panSlot;
+        gazeElevationSlot = gaze.elevationSlot;
+        gazeCockSlot = gaze.cockSlot;
+    }
+    void setGaze(const GazeTrack &&) = delete;
 };
 
 struct SpeechTrackOptions {
@@ -222,6 +234,29 @@ struct SpeechTrackResult {
     std::vector<uint8_t> lastBodyFrame;
 };
 
+// Preserve all 64 bits across telemetry backends that round large numbers.
+inline void recordRenderSeed(OperationSpan &span, uint64_t seed) {
+    span.setAttribute("animation.render_seed", std::to_string(seed));
+}
+
+// One summary per render, streamed turn or re-render batch. Count built
+// tracks, including work completed before a later publish failure.
+struct SpeechTrackSummary {
+    int64_t tracks{0};
+    int64_t panTracks{0};
+    int64_t elevationTracks{0};
+    int64_t cockEligibleTracks{0};
+    int64_t idleTracks{0};
+    int64_t speakingFrames{0};
+    int64_t invalidMouthSlots{0};
+    SpeakerGazeCounts speaker;
+
+    void add(const SpeechTrackResult &built, const GazeTrack &gaze);
+    void record(OperationSpan &span) const;
+};
+
+// Only pass a span for a single track or the speaker of a streamed turn.
+// Shared spans receive SpeechTrackSummary once after the loop.
 // The shared inner loop. Cycles base frames + (when in range) writes mouth
 // byte at mouthSlot. Optionally separates speaking vs idle frames per the
 // dialog rules.

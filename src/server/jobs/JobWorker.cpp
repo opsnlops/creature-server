@@ -1315,6 +1315,7 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
 
     std::size_t succeeded = 0;
     std::vector<std::string> failures;
+    voice::SpeechTrackSummary summary;
 
     for (std::size_t index = 0; index < animationIds.size(); ++index) {
         const auto &animationId = animationIds[index];
@@ -1416,6 +1417,9 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
 
         // Rebuild every track.
         std::mt19937 rng(static_cast<uint32_t>(animation.metadata.render_seed));
+        if (jobState.span && animationIds.size() == 1) {
+            voice::recordRenderSeed(*jobState.span, animation.metadata.render_seed);
+        }
 
         // Resolve the geometry of everyone this stage places, so each creature
         // can aim at the others.
@@ -1580,12 +1584,7 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
             trackInput.totalFrames = totalFrames;
             trackInput.creatureId = track.creature_id;
             trackInput.animationId = animation.id;
-            trackInput.gazePanBytes = gaze.panBytes;
-            trackInput.gazeElevationBytes = gaze.elevationBytes;
-            trackInput.gazeCockBytes = gaze.cockBytes;
-            trackInput.gazePanSlot = gaze.panSlot;
-            trackInput.gazeElevationSlot = gaze.elevationSlot;
-            trackInput.gazeCockSlot = gaze.cockSlot;
+            trackInput.setGaze(gaze);
 
             voice::SpeechTrackOptions trackOptions;
             trackOptions.dialogIdleMode = true;
@@ -1593,16 +1592,17 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
             trackOptions.idleFrames = idleFrames;
             trackOptions.idleStartOffset = choiceIt->idle_start_offset;
 
-            auto trackResult = voice::buildSpeechTrack(trackInput, trackOptions, jobState.span);
+            auto trackResult = voice::buildSpeechTrack(trackInput, trackOptions);
             if (!trackResult.isSuccess()) {
                 failures.push_back(fmt::format("{}: {}", animationId, trackResult.getError()->getMessage()));
                 trackFailure = true;
                 break;
             }
-            auto newTrack = trackResult.getValue()->track;
+            auto built = trackResult.getValue().value();
+            summary.add(built, gaze);
             // Keep the track's identity — this is the same track, re-motioned.
-            newTrack.id = track.id;
-            rebuilt.tracks.push_back(std::move(newTrack));
+            built.track.id = track.id;
+            rebuilt.tracks.push_back(std::move(built.track));
         }
 
         if (trackFailure) {
@@ -1633,6 +1633,7 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
     result["requested"] = animationIds.size();
     result["failures"] = failures;
     if (jobState.span) {
+        summary.record(*jobState.span);
         jobState.span->setAttribute("rerender.succeeded", static_cast<int64_t>(succeeded));
         jobState.span->setAttribute("rerender.failed", static_cast<int64_t>(failures.size()));
     }
@@ -2568,12 +2569,7 @@ void JobWorker::handleDialogJob(JobState &jobState) {
             if (gaze.empty()) {
                 continue; // creature has no gaze config
             }
-            cti.gazePanBytes = std::move(gaze.panBytes);
-            cti.gazeElevationBytes = std::move(gaze.elevationBytes);
-            cti.gazeCockBytes = std::move(gaze.cockBytes);
-            cti.gazePanSlot = gaze.panSlot;
-            cti.gazeElevationSlot = gaze.elevationSlot;
-            cti.gazeCockSlot = gaze.cockSlot;
+            cti.gaze = std::move(gaze);
             ++aimedCreatures;
         }
 
@@ -2581,6 +2577,7 @@ void JobWorker::handleDialogJob(JobState &jobState) {
              renderStage.title, aimedCreatures, creatureInputs.size(), timeline.size());
         if (jobState.span) {
             jobState.span->setAttribute("dialog.stage_id", stageId);
+            voice::recordRenderSeed(*jobState.span, renderSeed);
             jobState.span->setAttribute("dialog.stage_title", renderStage.title);
             jobState.span->setAttribute("dialog.aimed_creatures", static_cast<int64_t>(aimedCreatures));
         }

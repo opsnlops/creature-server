@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include "DialogPipeline.h"
+#include "GazeTrack.h"
 #include "model/Animation.h"
 #include "util/ObservabilityManager.h"
 #include "util/Result.h"
@@ -64,12 +65,7 @@ struct CreatureTrackInput {
     /// Per-frame head-aiming bytes from GazeTrack (#119), and the slots they
     /// belong in. All empty when no stage was bound to the render, in which
     /// case the produced frames are byte-identical to the pre-#119 output.
-    std::vector<uint8_t> gazePanBytes;
-    std::vector<uint8_t> gazeElevationBytes;
-    std::vector<uint8_t> gazeCockBytes;
-    std::size_t gazePanSlot{0};
-    std::size_t gazeElevationSlot{0};
-    std::size_t gazeCockSlot{0};
+    GazeTrack gaze;
 };
 
 /// Build the multi-creature Animation for a finished dialog scene.

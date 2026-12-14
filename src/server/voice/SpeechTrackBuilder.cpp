@@ -133,6 +133,37 @@ Result<ResolvedSpeechBase> resolveIdleBaseFrames(const creatures::Creature &crea
     return resolveLoopFrames(creature, creature.idle_animation_ids, LoopKind::Idle, db, rng, std::move(parentSpan));
 }
 
+void SpeechTrackSummary::add(const SpeechTrackResult &built, const GazeTrack &gaze) {
+    ++tracks;
+    panTracks += built.gazePanApplied;
+    elevationTracks += built.gazeElevationApplied;
+    cockEligibleTracks += built.gazeCockApplied;
+    idleTracks += built.idleFramesUsed;
+    speakingFrames += static_cast<int64_t>(built.speakingFrameCount);
+    invalidMouthSlots += !built.mouthSlotInRange;
+    speaker.planned += gaze.speaker.planned;
+    speaker.alreadyTargeted += gaze.speaker.alreadyTargeted;
+    speaker.cancelledPending += gaze.speaker.cancelledPending;
+    speaker.tooLate += gaze.speaker.tooLate;
+}
+
+void SpeechTrackSummary::record(OperationSpan &span) const {
+    span.setAttribute("tracks.built", tracks);
+    span.setAttribute("tracks.idle", idleTracks);
+    span.setAttribute("tracks.speaking_frames", speakingFrames);
+    span.setAttribute("tracks.invalid_mouth_slots", invalidMouthSlots);
+    if (invalidMouthSlots > 0) {
+        span.setAttribute("mouth.slot_out_of_range", true);
+    }
+    span.setAttribute("gaze.pan.tracks", panTracks);
+    span.setAttribute("gaze.elevation.tracks", elevationTracks);
+    span.setAttribute("gaze.cock.eligible_tracks", cockEligibleTracks);
+    span.setAttribute("gaze.speaker.planned", speaker.planned);
+    span.setAttribute("gaze.speaker.already_targeted", speaker.alreadyTargeted);
+    span.setAttribute("gaze.speaker.cancelled_pending", speaker.cancelledPending);
+    span.setAttribute("gaze.speaker.too_late", speaker.tooLate);
+}
+
 Result<SpeechTrackResult> buildSpeechTrack(const SpeechTrackInput &input, const SpeechTrackOptions &options,
                                            std::shared_ptr<OperationSpan> parentSpan) {
     if (input.baseFrames.empty()) {

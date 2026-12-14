@@ -12,6 +12,8 @@ namespace {
 
 constexpr float kRadToDeg = 180.0f / std::numbers::pi_v<float>;
 
+bool sameAngle(float a, float b) { return std::abs(a - b) < 0.5f; }
+
 /// Smooth acceleration in, smooth deceleration out, over t in [0, 1]. A linear
 /// ramp reads as robotic no matter how well the timing is jittered.
 float smoothstep(float t) {
@@ -254,14 +256,13 @@ GazeTrack buildGazeTrack(const GazeGeometry &self, const std::vector<GazeGeometr
     // plays to the audience; listeners watch whoever holds the floor; when the
     // floor goes quiet for long enough, everyone eases back to a neutral,
     // head-forward pose rather than holding their last target indefinitely.
+    enum class MoveKind { Listen, Speak, Relax };
     struct GazeSegmentLocal {
         std::size_t changeFrame{0};
         float panAngle{0.0f};
         float elevationAngle{0.0f};
         float cockAngle{0.0f};
-        // A relax-to-neutral rather than an aim. Moves slower and never
-        // overshoots — settling back is not a reaction to anything.
-        bool neutral{false};
+        MoveKind kind{MoveKind::Listen};
     };
     // Which way this creature favours cocking its head. Drawn once per scene,
     // before anything else touches the rng, so it stays stable and the stream
@@ -299,14 +300,14 @@ GazeTrack buildGazeTrack(const GazeGeometry &self, const std::vector<GazeGeometr
 
     auto pushNeutral = [&](std::size_t at) {
         const auto &last = segments.back();
-        if (std::abs(last.panAngle - panCentre) < 0.5f && std::abs(last.elevationAngle - elevationCentre) < 0.5f &&
-            std::abs(last.cockAngle - cockCentre) < 0.5f) {
+        if (sameAngle(last.panAngle, panCentre) && sameAngle(last.elevationAngle, elevationCentre) &&
+            sameAngle(last.cockAngle, cockCentre)) {
             return; // already neutral
         }
         if (!segments.empty() && at <= segments.back().changeFrame) {
             return; // would land on or before the move already in flight
         }
-        segments.push_back(GazeSegmentLocal{at, panCentre, elevationCentre, cockCentre, true});
+        segments.push_back(GazeSegmentLocal{at, panCentre, elevationCentre, cockCentre, MoveKind::Relax});
     };
 
     auto considerNeutralReturn = [&](std::size_t quietSince, std::size_t nextChange) {
@@ -387,22 +388,29 @@ GazeTrack buildGazeTrack(const GazeGeometry &self, const std::vector<GazeGeometr
 
         const auto &last = segments.back();
         // Sub-degree changes aren't worth a whole head move.
-        if (std::abs(panAngle - last.panAngle) < 0.5f && std::abs(elevationAngle - last.elevationAngle) < 0.5f &&
-            std::abs(cockAngle - last.cockAngle) < 0.5f) {
+        if (sameAngle(panAngle, last.panAngle) && sameAngle(elevationAngle, last.elevationAngle) &&
+            sameAngle(cockAngle, last.cockAngle)) {
+            if (selfIsSpeaking && (self.pan || self.elevation)) {
+                ++track.speaker.alreadyTargeted;
+            }
             continue;
         }
-        // Not everyone reacts to every turn. Drawing this per transition (and
-        // per creature, since each has its own rng stream position) is what
-        // keeps the group from moving as one organism.
-        if (drawFloat(rng, 0.0f, 1.0f) < options.ignoreTurnChance) {
+        // Only listeners can ignore a turn. Still draw for the speaker to
+        // preserve the random sequence on turns that already aimed correctly.
+        const bool ignoreTurn = drawFloat(rng, 0.0f, 1.0f) < options.ignoreTurnChance;
+        if (!selfIsSpeaking && ignoreTurn) {
             continue;
         }
         // Too late in the scene to be worth starting; wind down instead. The
         // rng draws above still happened, so the stream stays deterministic.
         if (span.startFrame >= latestUsefulStart) {
+            if (selfIsSpeaking && (self.pan || self.elevation)) {
+                ++track.speaker.tooLate;
+            }
             continue;
         }
-        segments.push_back(GazeSegmentLocal{span.startFrame, panAngle, elevationAngle, cockAngle, false});
+        segments.push_back(GazeSegmentLocal{span.startFrame, panAngle, elevationAngle, cockAngle,
+                                            selfIsSpeaking ? MoveKind::Speak : MoveKind::Listen});
     }
 
     // The end of the scene is the case that actually matters, and it is NOT
@@ -485,14 +493,13 @@ GazeTrack buildGazeTrack(const GazeGeometry &self, const std::vector<GazeGeometr
         const float elevationScale = drawFloat(rng, options.elevationTravelScaleMin, options.elevationTravelScaleMax);
         float overshoot = drawFloat(rng, options.minOvershootDegrees, options.maxOvershootDegrees);
 
-        // Settling home doesn't overshoot, and it doesn't get a reaction delay
-        // either — there is no cue to react to. Budgeting the full draw here is
-        // what made the wind-down start uselessly early and cut short the time
-        // creatures spent actually looking at each other.
-        //
-        // The draws above still happen unconditionally so the rng stream stays
-        // in lockstep regardless of where the neutral returns land.
-        if (segment.neutral) {
+        // Draw first to keep the rng sequence stable across move kinds.
+        if (segment.kind == MoveKind::Speak) {
+            // The speaker knows its own cue. Start the smooth sweep as the
+            // line opens, even for a reply shorter than a listener's delay.
+            reactionFrames = 0;
+        } else if (segment.kind == MoveKind::Relax) {
+            // The wind-down budget allows only the minimum delay and no overshoot.
             panTravelMs = static_cast<uint32_t>(std::lround(panTravelMs * options.neutralReturnTravelScale));
             reactionFrames = msToFrames(options.minReactionMs, msPerFrame);
             overshoot = 0.0f;
@@ -530,9 +537,14 @@ GazeTrack buildGazeTrack(const GazeGeometry &self, const std::vector<GazeGeometr
         track.cockSlot = self.cock->slot;
     }
 
-    auto arm = [](AxisMotion &motion, std::size_t frame, std::size_t start, std::size_t arrive, std::size_t settled,
-                  float target, float overshoot) {
+    auto arm = [](AxisMotion &motion, MoveKind kind, std::size_t frame, std::size_t start, std::size_t arrive,
+                  std::size_t settled, float target, float overshoot) {
         const float now = evaluateAxis(motion, frame);
+        // A quick reply can cancel a listener turn before the head has moved.
+        // Cancel the pending motion without overshooting an already aligned axis.
+        if (kind == MoveKind::Speak && sameAngle(now, target)) {
+            overshoot = 0.0f;
+        }
         motion.held = now;
         motion.from = now;
         motion.start = std::max(start, frame);
@@ -553,10 +565,23 @@ GazeTrack buildGazeTrack(const GazeGeometry &self, const std::vector<GazeGeometr
         while (nextMove < moves.size() && segments[nextMove + 1].changeFrame <= f) {
             const auto &move = moves[nextMove];
             const auto &segment = segments[nextMove + 1];
-            arm(panMotion, now, move.start, move.panArrive, move.panSettled, segment.panAngle, move.panOvershoot);
-            arm(elevationMotion, now, move.start, move.elevationArrive, move.elevationSettled, segment.elevationAngle,
-                move.elevationOvershoot);
-            arm(cockMotion, now, move.start, move.cockArrive, move.cockSettled, segment.cockAngle, 0.0f);
+            // All axes share a start time, including a carried streamed move.
+            const bool pending = panMotion.active && now <= panMotion.start;
+            arm(panMotion, segment.kind, now, move.start, move.panArrive, move.panSettled, segment.panAngle,
+                move.panOvershoot);
+            arm(elevationMotion, segment.kind, now, move.start, move.elevationArrive, move.elevationSettled,
+                segment.elevationAngle, move.elevationOvershoot);
+            arm(cockMotion, segment.kind, now, move.start, move.cockArrive, move.cockSettled, segment.cockAngle, 0.0f);
+            if (segment.kind == MoveKind::Speak && (self.pan || self.elevation)) {
+                if ((self.pan && !sameAngle(panMotion.from, segment.panAngle)) ||
+                    (self.elevation && !sameAngle(elevationMotion.from, segment.elevationAngle))) {
+                    ++track.speaker.planned;
+                } else if (pending) {
+                    ++track.speaker.cancelledPending;
+                } else {
+                    ++track.speaker.alreadyTargeted;
+                }
+            }
             ++nextMove;
         }
 
