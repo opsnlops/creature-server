@@ -120,6 +120,15 @@ struct SpeakerSpan {
     std::string creatureId;
 };
 
+/// One planning outcome per own turn with pan or elevation. These describe
+/// intent, not whether a sweep finished or an output slot was writable.
+struct SpeakerGazeCounts {
+    int64_t planned{0};
+    int64_t alreadyTargeted{0};
+    int64_t cancelledPending{0};
+    int64_t tooLate{0};
+};
+
 /// Per-frame servo bytes for one creature's head. An empty vector means that
 /// axis isn't driven and the caller must leave those bytes untouched — which
 /// is different from "drive it to its centre".
@@ -133,6 +142,7 @@ struct GazeTrack {
     std::size_t panSlot{0};
     std::size_t elevationSlot{0};
     std::size_t cockSlot{0};
+    SpeakerGazeCounts speaker;
 
     [[nodiscard]] bool empty() const { return panBytes.empty() && elevationBytes.empty() && cockBytes.empty(); }
 };
@@ -141,7 +151,8 @@ struct GazeTrack {
 /// docs/idle-and-stage-gaze-plan.md; they're grouped here so they can be
 /// adjusted against real hardware without hunting through the implementation.
 struct GazeOptions {
-    // How long after a turn changes before this creature reacts. Drawn per
+    // How long a listener waits to react. Speakers begin turning as their
+    // own line opens, with the same smooth travel as listeners. Drawn per
     // creature per transition — the spread across creatures is what stops four
     // heads snapping on the same cue, which is the single creepiest failure.
     uint32_t minReactionMs{150};
@@ -190,8 +201,8 @@ struct GazeOptions {
     // deliberately longer than an ordinary pause between sentences — a breath
     // mid-conversation must not send four heads home and straight back.
     uint32_t neutralReturnHoldMs{1500};
-    // How much slower settling home is than a head turn. Relaxing, not
-    // reacting: it also skips the overshoot and the reaction delay entirely.
+    // How much slower settling home is than a head turn. It uses the minimum
+    // delay and skips overshoot.
     //
     // This directly sets how early the wind-down starts, and therefore how much
     // of the scene the creatures spend actually looking at each other. Keep it

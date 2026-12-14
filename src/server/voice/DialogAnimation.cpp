@@ -197,6 +197,18 @@ Result<Animation> buildDialogAnimation(const DialogAssembled &assembled,
     animation.metadata.multitrack_audio = true; // 17-channel WAV per Phase 3.
     animation.metadata.note = fmt::format("Generated dialog scene ({} creatures)", assembled.perCreature.size());
     animation.tracks.reserve(assembled.perCreature.size());
+    SpeechTrackSummary summary;
+    // Keep completed work with the stage and seed even if a later track fails.
+    const auto &summarySpan = parentSpan ? parentSpan : span;
+    auto failTrack = [&](const ServerError &failure) {
+        if (summarySpan) {
+            summary.record(*summarySpan);
+        }
+        if (span) {
+            recordSpanError(span, failure.getMessage(), "SpeechTrackBuildFailed", failure.getCode());
+        }
+        return Result<Animation>{failure};
+    };
 
     for (std::size_t pcIdx = 0; pcIdx < assembled.perCreature.size(); ++pcIdx) {
         const auto &input = creatureInputs[matched[pcIdx]];
@@ -235,9 +247,7 @@ Result<Animation> buildDialogAnimation(const DialogAssembled &assembled,
                         "buildDialogAnimation: creature '{}' baseFrames[{}] width {} != baseFrames[0] width {}",
                         input.creatureId, f, input.baseFrames[f].size(), frameWidth);
                     error(msg);
-                    if (span)
-                        span->setError(msg);
-                    return Result<Animation>{ServerError(ServerError::InvalidData, msg)};
+                    return failTrack(ServerError(ServerError::InvalidData, msg));
                 }
             }
         }
@@ -255,32 +265,32 @@ Result<Animation> buildDialogAnimation(const DialogAssembled &assembled,
         trackInput.totalFrames = totalFrames;
         trackInput.creatureId = input.creatureId;
         trackInput.animationId = animation.id;
-        trackInput.gazePanBytes = input.gazePanBytes;
-        trackInput.gazeElevationBytes = input.gazeElevationBytes;
-        trackInput.gazeCockBytes = input.gazeCockBytes;
-        trackInput.gazePanSlot = input.gazePanSlot;
-        trackInput.gazeElevationSlot = input.gazeElevationSlot;
-        trackInput.gazeCockSlot = input.gazeCockSlot;
+        trackInput.setGaze(input.gaze);
         SpeechTrackOptions trackOptions;
         trackOptions.dialogIdleMode = true;
         trackOptions.bodyTailFrames = kBodyTailFrames;
         trackOptions.idleFrames = input.idleFrames;
         trackOptions.idleStartOffset = input.idleStartOffset;
-        auto trackResult = buildSpeechTrack(trackInput, trackOptions, span);
+        auto trackResult = buildSpeechTrack(trackInput, trackOptions);
         if (!trackResult.isSuccess()) {
-            return Result<Animation>{trackResult.getError().value()};
+            return failTrack(trackResult.getError().value());
         }
+        auto built = trackResult.getValue().value();
+        summary.add(built, input.gaze);
         debug("buildDialogAnimation: creature '{}' (voice '{}'): {} total frames, {} speaking, {} silent ({})",
-              input.creatureId, input.voiceId, totalFrames, trackResult.getValue()->speakingFrameCount,
-              totalFrames - trackResult.getValue()->speakingFrameCount,
-              trackResult.getValue()->idleFramesUsed ? "cycling idle loop" : "frozen on baseFrames[0]");
+              input.creatureId, input.voiceId, totalFrames, built.speakingFrameCount,
+              totalFrames - built.speakingFrameCount,
+              built.idleFramesUsed ? "cycling idle loop" : "frozen on baseFrames[0]");
 
-        animation.tracks.push_back(std::move(trackResult.getValue()->track));
+        animation.tracks.push_back(std::move(built.track));
     }
 
     info("buildDialogAnimation: built animation '{}' for {} creatures, {} frames ({:.2f}s) @ {}ms/frame", animation.id,
          animation.tracks.size(), totalFrames, totalMs / 1000.0, msPerFrame);
 
+    if (summarySpan) {
+        summary.record(*summarySpan);
+    }
     if (span) {
         span->setAttribute("animation.id", animation.id);
         span->setAttribute("animation.duration_s", totalMs / 1000.0);

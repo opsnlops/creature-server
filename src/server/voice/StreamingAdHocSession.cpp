@@ -859,7 +859,12 @@ Result<void> StreamingAdHocSession::addTurn(const std::string &creatureId, const
             if (trackSpan) {
                 trackSpan->setAttribute("animation.target.frames", static_cast<int64_t>(targetFrames));
                 trackSpan->setAttribute("animation.tracks", static_cast<int64_t>(participants_.size()));
+                recordRenderSeed(*trackSpan, renderSeed_);
+                if (haveStage_) {
+                    trackSpan->setAttribute("stage.id", stage_.id);
+                }
             }
+            SpeechTrackSummary summary;
             for (std::size_t i = 0; i < participants_.size(); ++i) {
                 const Participant &participant = participants_[i];
                 const CreatureContinuity &before = previous.creatures[i];
@@ -896,16 +901,14 @@ Result<void> StreamingAdHocSession::addTurn(const std::string &creatureId, const
                 if (haveStage_) {
                     gazeTrack = buildGazeTrack(gazeGeometries_[i], gazeGeometries_, timeline, targetFrames, msPerFrame_,
                                                gazeRngs_[i], GazeOptions{}, &gaze);
-                    trackInput.gazePanBytes = gazeTrack.panBytes;
-                    trackInput.gazeElevationBytes = gazeTrack.elevationBytes;
-                    trackInput.gazeCockBytes = gazeTrack.cockBytes;
-                    trackInput.gazePanSlot = gazeTrack.panSlot;
-                    trackInput.gazeElevationSlot = gazeTrack.elevationSlot;
-                    trackInput.gazeCockSlot = gazeTrack.cockSlot;
+                    trackInput.setGaze(gazeTrack);
                 }
 
-                auto trackResult = buildSpeechTrack(trackInput, trackOptions, trackSpan);
+                auto trackResult = buildSpeechTrack(trackInput, trackOptions, isSpeaker ? trackSpan : nullptr);
                 if (!trackResult.isSuccess()) {
+                    if (trackSpan) {
+                        summary.record(*trackSpan);
+                    }
                     const auto failure = trackResult.getError().value();
                     lifecycleFailed_.store(true);
                     recordSpanError(trackSpan, failure.getMessage(), "SpeechTrackBuildFailed", failure.getCode());
@@ -914,6 +917,7 @@ Result<void> StreamingAdHocSession::addTurn(const std::string &creatureId, const
                     return Result<RenderedTurn>{trackResult.getError().value()};
                 }
                 auto built = trackResult.getValue().value();
+                summary.add(built, gazeTrack);
 
                 CreatureContinuity &after = next.creatures[i];
                 after.primed = true;
@@ -927,6 +931,7 @@ Result<void> StreamingAdHocSession::addTurn(const std::string &creatureId, const
                 tracks.push_back(std::move(built.track));
             }
             if (trackSpan) {
+                summary.record(*trackSpan);
                 trackSpan->setAttribute("animation.frames", static_cast<int64_t>(targetFrames));
                 trackSpan->setAttribute("frame.base.offset",
                                         static_cast<int64_t>(previous.creatures[speakerIndex].speechOffset));
