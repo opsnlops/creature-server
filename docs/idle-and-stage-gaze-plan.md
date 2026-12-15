@@ -670,7 +670,7 @@ iXML LIPSYNC block, mapped to creatures by `audio_channel`, falling back to
 scraping the existing track's mouth slot. **The fallback has a caveat:** a
 creature that froze on its speech loop's first frame carries that frame's
 mouth value through every silent frame, so scraping can mistake silence for
-speech if the loop author left the beak open. iXML is authoritative.
+speech if the loop author left the beak open.
 
 `render_seed` turned out to be insufficient on its own, so
 `metadata.source_render_choices` was added — which speech loop and idle
@@ -683,6 +683,53 @@ provably changes only the head aiming.
 Per-animation re-render OVERWRITES in place. To keep both a mainstage and a
 travel rendition, render the script twice with different `stage_id`s — the
 `(script, stage)` key makes those coexist.
+
+### Repairing old dialog renders (#293)
+
+Run the existing motion re-render against the original stage. This replaces
+the saved animation in place. Use the single-animation route to check one
+performance before running a batch. Set `SERVER` to the server base URL and
+`ANIMATION_ID` to the animation UUID. Use the returned `job_id` for `JOB_ID`
+and repeat the GET until the job completes.
+
+```sh
+curl -fsS -X POST "$SERVER/api/v1/animation/$ANIMATION_ID/rerender" \
+  -H 'Content-Type: application/json' -d '{}'
+curl -fsS "$SERVER/api/v1/job/$JOB_ID"
+```
+
+The worker checks each WAV channel for continuous speech across a turn gap
+in its `WORD_ALIGNMENT`. It regenerates just the joined words, then builds
+mouth motion and gaze from the corrected cues. No voice request is made.
+The WAV stays byte-for-byte intact, including its original `LIPSYNC`. Future
+re-renders repeat the correction. Rendering from a promoted take also checks
+the saved cues before writing a new WAV.
+
+A reply from another creature splits a pause even when the original
+speaker returns within 400 ms. Short pauses with no reply still count as
+one turn.
+
+Read `failures`, `checked_lanes`, `repaired_lanes` and `unverified_lanes`
+from the JSON string in the completed job's `result` field. The counts
+include only published animations. Checked lanes include both repaired
+and unverified lanes. Fresh synthesis is excluded. Inspect the
+`StageRerender.animation` span for `animation.id`, `stage.id` and
+`rerender.channel_outcomes` to see which channels changed or were skipped.
+
+Repair requires one channel owner, one usable cue track and one complete
+word track. If the words are missing, malformed or ambiguous, the worker
+keeps the original cues. Without usable cues or unique ownership, stage
+re-rendering recovers motion from the saved track. A promoted file with
+no usable cues triggers the prior-render fallback. Both the dialog WAV
+writer and the reader enforce a 1 MiB iXML payload limit.
+
+For a whole stage use `POST /api/v1/stage/{id}/rerender` with `{}` so even
+animations whose stage has not changed are included.
+
+For *UU - You might be UU if — Mainstage*, expect four repaired lanes.
+At 22.00 s (frame 1100), only Mango should have a nonzero mouth byte.
+The speaker timeline should return to Mango at 20.90 s and the listeners
+should turn toward her subject to their normal reaction delays.
 
 ### What the first real renders showed (issue #144)
 

@@ -1,5 +1,6 @@
 #include "server/voice/IxmlReader.h"
 
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -7,13 +8,12 @@
 #include <string_view>
 #include <vector>
 
+#include "server/config.h"
 #include "server/voice/IxmlTimedTokens.h"
 
 namespace creatures::voice {
 
 namespace {
-
-constexpr std::uint32_t kMaxIxmlPayloadBytes = 1024 * 1024;
 
 template <typename T> bool readLE(std::ifstream &in, T &out) {
     in.read(reinterpret_cast<char *>(&out), sizeof(T));
@@ -45,6 +45,10 @@ std::optional<std::string> readIxmlChunk(const std::filesystem::path &path) {
         return std::nullopt;
     }
 
+    const auto riffEnd = static_cast<std::uint64_t>(riffSize) + 8;
+    if (riffEnd > fileSize || riffSize < 4)
+        return std::nullopt;
+
     // Walk subchunks looking for iXML, skipping every other chunk's payload
     // (including the large `data` chunk) by its declared size.
     while (in.good()) {
@@ -56,8 +60,8 @@ std::optional<std::string> readIxmlChunk(const std::filesystem::path &path) {
         }
         const auto payloadPosition = in.tellg();
         const auto paddedChunkSize = static_cast<std::uint64_t>(chunkSize) + (chunkSize % 2 == 1 ? 1ULL : 0ULL);
-        if (payloadPosition < 0 || static_cast<std::uint64_t>(payloadPosition) > fileSize ||
-            paddedChunkSize > fileSize - static_cast<std::uint64_t>(payloadPosition)) {
+        if (payloadPosition < 0 || static_cast<std::uint64_t>(payloadPosition) > riffEnd ||
+            paddedChunkSize > riffEnd - static_cast<std::uint64_t>(payloadPosition)) {
             return std::nullopt;
         }
 
@@ -248,20 +252,27 @@ std::optional<std::string> extractField(std::string_view doc, std::string_view t
     return std::nullopt;
 }
 
-// The inner content of the first `<tag>…</tag>` as a raw view, for scoping a parent
-// section (TRACK_LIST, LIPSYNC, WORD_ALIGNMENT) before iterating its children.
+// Timing sections and their channel/payload fields must be unique. Taking
+// the first of two would silently discard evidence of ambiguous ownership.
 std::optional<std::string_view> sectionOf(std::string_view doc, std::string_view tag) {
     if (auto span = firstElement(doc, tag, 0)) {
+        if (firstElement(doc, tag, span->endPos))
+            return std::nullopt;
         return span->content;
     }
     return std::nullopt;
 }
 
-uint16_t parseChannel(const std::optional<std::string> &s) {
+uint16_t parseChannel(std::optional<std::string_view> s) {
     if (!s) {
         return 0;
     }
-    return static_cast<uint16_t>(std::strtoul(s->c_str(), nullptr, 10));
+    uint16_t channel = 0;
+    const auto [end, error] = std::from_chars(s->data(), s->data() + s->size(), channel);
+    if (error != std::errc{} || end != s->data() + s->size() || channel > creatures::rtp::CHANNEL_COUNT) {
+        return 0;
+    }
+    return channel;
 }
 
 // A section's `<TRACK>` rows as (channel, name, packed tokens). Shared by the
@@ -284,15 +295,17 @@ std::vector<TimedTrack> parseTimedTrackSection(std::string_view doc, std::string
     std::size_t pos = 0;
     while (auto track = firstElement(*section, "TRACK", pos)) {
         pos = track->endPos;
-        auto channel = extractField(track->content, "CHANNEL_INDEX");
+        auto channel = sectionOf(track->content, "CHANNEL_INDEX");
         if (!channel) {
             continue;
         }
         TimedTrack t;
         t.channel = parseChannel(channel);
+        if (t.channel == 0 || t.channel == creatures::rtp::CHANNEL_COUNT)
+            continue;
         t.name = extractField(track->content, "NAME").value_or("");
-        if (auto payload = extractField(track->content, payloadTag)) {
-            t.tokens = parseTimedTokens(*payload);
+        if (auto payload = sectionOf(track->content, payloadTag)) {
+            t.tokens = parseTimedTokens(xmlUnescape(std::string(*payload)));
         }
         tracks.push_back(std::move(t));
     }
@@ -312,11 +325,13 @@ std::vector<DialogTrackInfo> parseIxmlTrackList(const std::string &ixmlDocument)
     // element is skipped naturally.
     while (auto track = firstElement(*section, "TRACK", pos)) {
         pos = track->endPos;
-        auto channel = extractField(track->content, "CHANNEL_INDEX");
+        auto channel = sectionOf(track->content, "CHANNEL_INDEX");
         if (!channel) {
             continue;
         }
-        tracks.push_back(DialogTrackInfo{parseChannel(channel), extractField(track->content, "NAME").value_or("")});
+        if (const auto index = parseChannel(channel)) {
+            tracks.push_back(DialogTrackInfo{index, extractField(track->content, "NAME").value_or("")});
+        }
     }
     return tracks;
 }

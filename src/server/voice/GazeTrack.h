@@ -253,11 +253,14 @@ struct GazeOptions {
 // Timeline + track construction
 // ---------------------------------------------------------------------------
 
+/// Preserve conversational pauses of up to 400 ms when nobody else speaks.
+[[nodiscard]] std::size_t speakerGapFrames(uint32_t msPerFrame);
+
 /// Derive who holds the floor over each stretch of the scene from the same
 /// per-creature mouth-byte streams the track builder already computes. A
 /// non-zero mouth byte means that creature is being voiced.
 ///
-/// Runs are merged across gaps up to `gapToleranceFrames` so ordinary
+/// Runs are merged across silent gaps up to `gapToleranceFrames` so ordinary
 /// between-word silence doesn't shred one turn into dozens of spans. When two
 /// creatures overlap, the one who started more recently wins the floor — an
 /// interruption reads as the interrupter taking over.

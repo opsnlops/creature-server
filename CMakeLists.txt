@@ -1096,6 +1096,8 @@ add_executable(creature-server-test
         tests/server/voice/PromotedTake_test.cpp
         src/server/voice/PromotedTake.cpp
         src/server/voice/TextToViseme.cpp
+        src/server/voice/RhubarbData.cpp
+        src/server/voice/SoundDataProcessor.cpp
         tests/server/voice/PcmWavWriter_test.cpp
         tests/server/voice/IxmlWriter_test.cpp
         tests/server/voice/IxmlReader_test.cpp

@@ -9,6 +9,9 @@
 
 namespace creatures::voice {
 
+/// Reader and writer must agree on the largest recoverable provenance document.
+inline constexpr std::uint32_t kMaxIxmlPayloadBytes = 1024 * 1024;
+
 /// One interleaved track in a dialog WAV, for the iXML `<TRACK_LIST>`.
 /// `channel` is 1-based (matches the creature `audio_channel` convention and
 /// iXML's own 1-based CHANNEL_INDEX). The BGM lane is channel 17.

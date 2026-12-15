@@ -147,6 +147,20 @@ void SpeechTrackSummary::add(const SpeechTrackResult &built, const GazeTrack &ga
     speaker.tooLate += gaze.speaker.tooLate;
 }
 
+void SpeechTrackSummary::merge(const SpeechTrackSummary &published) {
+    tracks += published.tracks;
+    panTracks += published.panTracks;
+    elevationTracks += published.elevationTracks;
+    cockEligibleTracks += published.cockEligibleTracks;
+    idleTracks += published.idleTracks;
+    speakingFrames += published.speakingFrames;
+    invalidMouthSlots += published.invalidMouthSlots;
+    speaker.planned += published.speaker.planned;
+    speaker.alreadyTargeted += published.speaker.alreadyTargeted;
+    speaker.cancelledPending += published.speaker.cancelledPending;
+    speaker.tooLate += published.speaker.tooLate;
+}
+
 void SpeechTrackSummary::record(OperationSpan &span) const {
     span.setAttribute("tracks.built", tracks);
     span.setAttribute("tracks.idle", idleTracks);

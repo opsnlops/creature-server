@@ -86,6 +86,36 @@ struct DialogPerCreature {
     /// the truth; `mouth` is empty. Use mouthCuesFor() rather than reading
     /// either field directly.
     std::optional<std::vector<RhubarbMouthCue>> mouthCues;
+
+    /// Bounded reason from savedDialogLane, never a transcript or other file text.
+    std::string timingIssue;
+};
+
+/// Resolve saved timing by channel. Missing/ambiguous tracks cannot be
+/// repaired, but a unique usable set of mouth cues can still drive motion.
+[[nodiscard]] DialogPerCreature savedDialogLane(uint16_t channel, const std::vector<DialogLipsyncTrack> &lipsync,
+                                                const std::vector<DialogWordTrack> &alignment);
+
+/// Check one saved lane against the WAV's word alignment (#293). Only
+/// replace words joined across a turn. Leave unverifiable lanes untouched.
+enum class DialogRepairStatus { Unverified, Unchanged, Repaired };
+[[nodiscard]] DialogRepairStatus repairJoinedWords(std::vector<RhubarbMouthCue> &cues,
+                                                   const std::vector<DialogWordTiming> &words, double duration,
+                                                   const TextToViseme &viseme);
+
+/// Counts only saved lanes, including ones that could not be verified.
+struct DialogRepairSummary {
+    int64_t checked{0};
+    int64_t repaired{0};
+    int64_t unverified{0};
+    std::string outcomes;
+
+    void check(uint16_t channel, DialogPerCreature &lane, double duration, const TextToViseme &viseme);
+    void skip(uint16_t channel, const std::string &reason);
+    void record(OperationSpan &span, const std::string &prefix) const;
+
+  private:
+    void addOutcome(uint16_t channel, const std::string &reason);
 };
 
 /// The one way to get a lane's mouth cues: pre-baked when the lane came from

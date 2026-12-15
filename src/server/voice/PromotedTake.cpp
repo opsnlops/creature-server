@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <fmt/format.h>
 
@@ -47,14 +48,21 @@ Result<DialogAssembled> loadAssembledTakeFromPromotedFile(const std::string &sou
     // Which lanes to lift: every named track in the file that the job knows a
     // voice for. Channel 17 is BGM and never a creature.
     std::unordered_map<uint16_t, std::string> voiceByChannel;
+    std::unordered_set<std::string> voices;
     for (const auto &lane : lanes) {
         if (lane.channel >= 1 && lane.channel < kDialogWavChannels) {
-            voiceByChannel.emplace(lane.channel, lane.voiceId);
+            if (!voices.insert(lane.voiceId).second)
+                return TakeResult{ServerError(ServerError::InvalidData, "multiple promoted channels share a voice")};
+            if (!voiceByChannel.emplace(lane.channel, lane.voiceId).second) {
+                return TakeResult{
+                    ServerError(ServerError::InvalidData, "multiple voices own the same promoted audio channel")};
+            }
         }
     }
     std::vector<uint16_t> channels;
     for (const auto &track : provenance.tracks) {
-        if (!track.name.empty() && voiceByChannel.contains(track.channel)) {
+        if (!track.name.empty() && voiceByChannel.contains(track.channel) &&
+            std::find(channels.begin(), channels.end(), track.channel) == channels.end()) {
             channels.push_back(track.channel);
         }
     }
@@ -76,23 +84,17 @@ Result<DialogAssembled> loadAssembledTakeFromPromotedFile(const std::string &sou
     assembled.sampleRate = kDialogSampleRate;
     std::unordered_map<uint16_t, std::size_t> laneIndex;
     for (const auto channel : channels) {
-        DialogPerCreature lane;
+        auto lane = savedDialogLane(channel, provenance.lipsync, provenance.wordAlignment);
         lane.voiceId = voiceByChannel.at(channel);
-        lane.mouthCues = std::vector<RhubarbMouthCue>{};
-        for (const auto &track : provenance.lipsync) {
-            if (track.channel != channel)
-                continue;
-            for (const auto &cue : track.cues) {
-                lane.mouthCues->push_back({cue.start, cue.end, cue.shape});
-            }
-        }
-        for (const auto &track : provenance.wordAlignment) {
-            if (track.channel == channel) {
-                lane.words = track.words;
-            }
-        }
         laneIndex.emplace(channel, assembled.perCreature.size());
         assembled.perCreature.push_back(std::move(lane));
+    }
+
+    // Let the worker try a prior render if none of the selected lanes
+    // carries usable motion, even when the file contains timing tags.
+    if (std::none_of(assembled.perCreature.begin(), assembled.perCreature.end(),
+                     [](const auto &lane) { return lane.mouthCues && !lane.mouthCues->empty(); })) {
+        return TakeResult{ServerError(ServerError::InvalidData, "promoted take has no usable mouth cues")};
     }
 
     // De-interleave in bounded blocks to EOF; a long scene is hundreds of

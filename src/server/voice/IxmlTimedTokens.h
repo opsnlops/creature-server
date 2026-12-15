@@ -6,6 +6,14 @@
 
 namespace creatures::voice {
 
+inline constexpr int kIxmlTimeDecimals = 3;
+inline constexpr double kIxmlTimeTick = [] {
+    double tick = 1;
+    for (int i = 0; i < kIxmlTimeDecimals; ++i)
+        tick /= 10;
+    return tick;
+}();
+
 /// One entry of a packed timed-token list: a token held over [start, end] seconds.
 /// Used for both the iXML LIPSYNC mouth cues (token = Rhubarb shape letter) and the
 /// WORD_ALIGNMENT words (token = the spoken word) — the two share this on-the-wire
@@ -23,9 +31,8 @@ struct TimedToken {
 /// parseTimedTokens — they are the single source of truth for the format.
 [[nodiscard]] std::string packTimedTokens(const std::vector<TimedToken> &tokens);
 
-/// Parse the packed form produced by packTimedTokens. Malformed entries (missing the
-/// two spaces separating start/end/token) are skipped with a warning rather than
-/// silently dropped. The input is expected already XML-unescaped.
+/// Parse one XML-unescaped track. Reject the entire track on any bad
+/// entry so a missing word cannot create a false gap between its neighbours.
 [[nodiscard]] std::vector<TimedToken> parseTimedTokens(std::string_view packed);
 
 } // namespace creatures::voice
