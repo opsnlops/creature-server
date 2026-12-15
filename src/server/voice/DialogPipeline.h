@@ -88,6 +88,13 @@ struct DialogPerCreature {
     std::optional<std::vector<RhubarbMouthCue>> mouthCues;
 };
 
+/// Check one saved lane against the WAV's word alignment (#293). Only
+/// replace words joined across a turn. Leave unverifiable lanes untouched.
+enum class DialogRepairStatus { Unverified, Unchanged, Repaired };
+[[nodiscard]] DialogRepairStatus repairJoinedWords(std::vector<RhubarbMouthCue> &cues,
+                                                   const std::vector<DialogWordTiming> &words, double duration,
+                                                   const TextToViseme &viseme);
+
 /// The one way to get a lane's mouth cues: pre-baked when the lane came from
 /// a promoted file, otherwise derived from its per-character timing.
 inline std::vector<RhubarbMouthCue> mouthCuesFor(const DialogPerCreature &lane, const TextToViseme &viseme) {

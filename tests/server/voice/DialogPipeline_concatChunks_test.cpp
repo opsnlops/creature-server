@@ -153,10 +153,12 @@ TEST(ConcatChunks, MouthTimingsShiftByAccumulatedOffset) {
     ASSERT_TRUE(r.isSuccess());
     const auto out = r.getValue().value();
     ASSERT_EQ(out.perCreature.size(), 1u);
-    ASSERT_EQ(out.perCreature[0].mouth.size(), 2u);
+    ASSERT_EQ(out.perCreature[0].mouth.size(), 3u);
 
     const auto &m1 = out.perCreature[0].mouth[0];
-    const auto &m2 = out.perCreature[0].mouth[1];
+    const auto &m2 = out.perCreature[0].mouth.back();
+    EXPECT_EQ(out.perCreature[0].mouth[1].character, ' ');
+    EXPECT_DOUBLE_EQ(out.perCreature[0].mouth[1].durationMs, 0.0);
     EXPECT_DOUBLE_EQ(m1.startTimeMs, 50.0) << "chunk1's char unchanged";
 
     // Expected offset for chunk 2: (s1 + gap)/SR seconds in ms.

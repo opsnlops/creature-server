@@ -1314,6 +1314,9 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
     }
 
     std::size_t succeeded = 0;
+    std::size_t repairedLanes = 0;
+    std::size_t unverifiedLanes = 0;
+    std::shared_ptr<voice::TextToViseme> viseme;
     std::vector<std::string> failures;
     voice::SpeechTrackSummary summary;
 
@@ -1352,7 +1355,7 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
         const auto placements = creatures::stagePlacements(stage);
 
         // Recover each creature's mouth bytes. Preferred source is the iXML
-        // LIPSYNC block in the rendered WAV, which is authoritative; scraping
+        // LIPSYNC block in the rendered WAV, checked against word timing; scraping
         // the existing track's mouth slot is the fallback for renders that
         // predate it. The distinction matters: a creature that froze on its
         // speech loop's first frame carries that frame's mouth value through
@@ -1360,6 +1363,8 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
         // the loop author left the beak open.
         std::unordered_map<std::string, std::vector<uint8_t>> mouthByCreature;
         std::string mouthSource = "scrape";
+        std::size_t repaired = 0;
+        std::size_t verified = 0;
 
         if (!animation.metadata.sound_file.empty()) {
             // Map audio channel -> creature id once, so the per-lipsync-track
@@ -1388,6 +1393,19 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
             if (auto resolved = creatures::audio::resolveSoundInRoot(soundRoot, soundBasename)) {
                 if (auto ixml = voice::readIxmlChunk(*resolved)) {
                     const auto lipsyncTracks = voice::parseIxmlLipsync(*ixml);
+                    const auto wordTracks = voice::parseIxmlWordAlignment(*ixml);
+                    // Match by channel, never by track order. Ambiguous tracks
+                    // cannot establish which timing belongs to a mouth.
+                    std::unordered_map<uint16_t, const voice::DialogWordTrack *> wordsByChannel;
+                    for (const auto &track : wordTracks) {
+                        if (!wordsByChannel.emplace(track.channel, &track).second) {
+                            wordsByChannel[track.channel] = nullptr;
+                        }
+                    }
+                    std::unordered_map<uint16_t, int> cueCounts;
+                    for (const auto &track : lipsyncTracks) {
+                        ++cueCounts[track.channel];
+                    }
                     creatures::SoundDataProcessor processor;
                     for (const auto &lipsync : lipsyncTracks) {
                         auto channelIt = creatureByChannel.find(lipsync.channel);
@@ -1406,10 +1424,22 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
                             converted.value = cue.shape;
                             snd.mouthCues.push_back(converted);
                         }
+                        // #293: use the same channel's preserved timing to recover
+                        // a bridged turn before building either motion or gaze.
+                        const auto *words = wordsByChannel[lipsync.channel];
+                        if (words && cueCounts[lipsync.channel] == 1) {
+                            if (!viseme) {
+                                viseme = getDialogTextToViseme();
+                            }
+                            const auto status =
+                                voice::repairJoinedWords(snd.mouthCues, words->words, snd.metadata.duration, *viseme);
+                            verified += status != voice::DialogRepairStatus::Unverified;
+                            repaired += status == voice::DialogRepairStatus::Repaired;
+                        }
                         mouthByCreature[channelIt->second] = processor.processSoundData(snd, msPerFrame, totalFrames);
                     }
                     if (!mouthByCreature.empty()) {
-                        mouthSource = "ixml";
+                        mouthSource = repaired ? "ixml+word_alignment" : "ixml";
                     }
                 }
             }
@@ -1623,6 +1653,8 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
 
         info("Stage re-render {}: rebuilt animation {} against stage '{}' ({} tracks, mouth source: {})",
              jobState.jobId, animationId, stage.title, rebuilt.tracks.size(), mouthSource);
+        repairedLanes += repaired;
+        unverifiedLanes += mouthByCreature.size() - verified;
         ++succeeded;
     }
 
@@ -1630,9 +1662,13 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
 
     nlohmann::json result;
     result["rerendered"] = succeeded;
+    result["repaired_lanes"] = repairedLanes;
+    result["unverified_lanes"] = unverifiedLanes;
     result["requested"] = animationIds.size();
     result["failures"] = failures;
     if (jobState.span) {
+        jobState.span->setAttribute("rerender.unverified_lanes", static_cast<int64_t>(unverifiedLanes));
+        jobState.span->setAttribute("rerender.repaired_lanes", static_cast<int64_t>(repairedLanes));
         summary.record(*jobState.span);
         jobState.span->setAttribute("rerender.succeeded", static_cast<int64_t>(succeeded));
         jobState.span->setAttribute("rerender.failed", static_cast<int64_t>(failures.size()));
@@ -2153,7 +2189,7 @@ void JobWorker::handleDialogJob(JobState &jobState) {
     if (!concatResult.isSuccess()) {
         return failJob(concatResult.getError().value().getMessage());
     }
-    const auto assembled = concatResult.getValue().value();
+    auto assembled = concatResult.getValue().value();
     updateProgress(0.60f);
 
     std::vector<int16_t> backgroundMusicSamples;
@@ -2261,6 +2297,22 @@ void JobWorker::handleDialogJob(JobState &jobState) {
         voiceToChannel.emplace(c.voiceId, c.audioChannel);
     }
 
+    // Promoted WAVs may also predate #293. Repair once so the new
+    // embedded LIPSYNC and the animation use identical cues.
+    auto viseme = getDialogTextToViseme();
+    std::size_t repairedLanes = 0;
+    for (auto &lane : assembled.perCreature) {
+        if (lane.mouthCues &&
+            voice::repairJoinedWords(*lane.mouthCues, lane.words,
+                                     static_cast<double>(assembled.totalSamples) / assembled.sampleRate,
+                                     *viseme) == voice::DialogRepairStatus::Repaired) {
+            ++repairedLanes;
+        }
+    }
+    if (jobState.span) {
+        jobState.span->setAttribute("dialog.repaired_lanes", static_cast<int64_t>(repairedLanes));
+    }
+
     // Build embedded provenance for permanent renders so an otherwise anonymous
     // dialog/<uuid>.wav can be traced back to its script (#47). Ad-hoc and
     // preview WAVs stay lean (nullptr below). This is a point-in-time snapshot,
@@ -2303,7 +2355,6 @@ void JobWorker::handleDialogJob(JobState &jobState) {
         // Lip sync: per-creature mouth cues derived from the ElevenLabs forced
         // alignment — the same visemes that drive the mouth servos — embedded so
         // the file carries its own lip sync (#53). Only creature-console reads it.
-        auto viseme = getDialogTextToViseme();
         std::unordered_map<std::string, std::pair<uint16_t, std::string>> laneByVoice;
         for (const auto &c : creaturesCache) {
             laneByVoice.emplace(c.voiceId, std::make_pair(c.audioChannel, nameById.at(c.creatureId)));
@@ -2345,7 +2396,6 @@ void JobWorker::handleDialogJob(JobState &jobState) {
     updateProgress(0.70f);
 
     // ---- Per-creature base body motion + mouth bytes.
-    auto viseme = getDialogTextToViseme();
     SoundDataProcessor soundProc;
 
     std::optional<uint32_t> msPerFrame;

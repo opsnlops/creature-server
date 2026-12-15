@@ -1,6 +1,7 @@
 #include "DialogPipeline.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,23 @@
 namespace creatures::voice {
 
 namespace {
+
+// The transcript separator is consumed before slicing. Restore a boundary
+// on the destination lane, even when other voices occupied the intervening
+// turns or whole chunks. Time alone doesn't split a word in TextToViseme.
+void appendMouth(std::vector<TextToViseme::CharTiming> &dst, const std::vector<TextToViseme::CharTiming> &src,
+                 double shiftMs) {
+    if (src.empty()) {
+        return;
+    }
+    if (!dst.empty()) {
+        dst.push_back({' ', src.front().startTimeMs + shiftMs, 0.0});
+    }
+    for (auto c : src) {
+        c.startTimeMs += shiftMs;
+        dst.push_back(c);
+    }
+}
 
 /// Split on runs of whitespace and count non-empty tokens. Matches Python's
 /// `str.split()` with no argument — the same primitive show.py uses.
@@ -36,6 +54,102 @@ std::size_t countWords(const std::string &s) {
 }
 
 } // namespace
+
+DialogRepairStatus repairJoinedWords(std::vector<RhubarbMouthCue> &cues, const std::vector<DialogWordTiming> &words,
+                                     double duration, const TextToViseme &viseme) {
+    // Old renders (#293) have a continuous run of voiced cues spanning
+    // an entire turn-sized gap. A pause in WORD_ALIGNMENT alone isn't a
+    // defect. Preserve healthy cues, including implicit silence between cues.
+    if (words.empty() || cues.empty() || !std::isfinite(duration)) {
+        return DialogRepairStatus::Unverified;
+    }
+    // These are file inputs. Bound the phoneme expansion and require
+    // ordered, in-range times before using them to replace existing cues.
+    std::size_t bytes = 0;
+    double previousEnd = 0;
+    for (const auto &word : words) {
+        bytes += word.word.size();
+        if (word.word.empty() || word.word.size() > dialog_pipeline::MAX_CHARS_PER_CHUNK ||
+            bytes > dialog_limits::kMaxForcedAlignmentTranscriptBytes || word.end > duration + 0.001 ||
+            !std::isfinite(word.start) || !std::isfinite(word.end) || word.start < previousEnd ||
+            word.end <= word.start) {
+            return DialogRepairStatus::Unverified;
+        }
+        previousEnd = word.end;
+    }
+
+    // Walk both ordered streams once. Coalesce consecutive joins, e.g. A
+    // returning three times with one word per turn.
+    std::vector<std::pair<std::size_t, std::size_t>> joins;
+    std::size_t next = 1;
+    // Phoneme subdivision can place adjacent endpoints a few ulps apart.
+    constexpr double epsilon = 1e-9;
+    double runStart = 0, runEnd = 0;
+    const auto wordChar = [](unsigned char c) { return std::isalpha(c) || c == '\''; };
+    for (const auto &cue : cues) {
+        if (!std::isfinite(cue.start) || !std::isfinite(cue.end) || cue.start + epsilon < runEnd ||
+            cue.end < cue.start || cue.end > duration + 0.001) {
+            return DialogRepairStatus::Unverified;
+        }
+        if (cue.value == "X") {
+            runStart = cue.end;
+        } else if (cue.start > runEnd + epsilon) {
+            runStart = cue.start;
+        }
+        runEnd = cue.end;
+        while (next < words.size() && words[next].start < runEnd) {
+            const auto &left = words[next - 1];
+            const auto &right = words[next];
+            // iXML stores times rounded to milliseconds.
+            if (runStart < left.end && wordChar(left.word.back()) && wordChar(right.word.front()) &&
+                right.start - left.end >= dialog_pipeline::INTER_TURN_GAP_SECS - 0.001) {
+                if (!joins.empty() && joins.back().second == next - 1) {
+                    joins.back().second = next;
+                } else {
+                    joins.emplace_back(next - 1, next);
+                }
+            }
+            ++next;
+        }
+    }
+    if (joins.empty()) {
+        return DialogRepairStatus::Unchanged;
+    }
+
+    // Keep the original character-derived shapes outside the joined words.
+    // A shape merged across an edge needs clipping on that side only.
+    std::vector<RhubarbMouthCue> fixed;
+    auto original = cues.begin();
+    for (const auto &[first, last] : joins) {
+        const double start = words[first].start, end = words[last].end;
+        while (original != cues.end() && original->start < start) {
+            fixed.push_back({original->start, std::min(original->end, start), original->value});
+            if (original->end > start) {
+                break;
+            }
+            ++original;
+        }
+
+        std::vector<TextToViseme::WordTiming> timings;
+        for (auto i = first; i <= last; ++i) {
+            timings.push_back({words[i].word, words[i].start, words[i].end});
+        }
+        for (const auto &cue : viseme.wordsToMouthCues(timings)) {
+            if (cue.end > start) { // skip the converter's leading rest from time zero
+                fixed.push_back(cue);
+            }
+        }
+        while (original != cues.end() && original->end <= end) {
+            ++original;
+        }
+        if (original != cues.end() && original->start < end) {
+            original->start = end;
+        }
+    }
+    fixed.insert(fixed.end(), original, cues.end());
+    cues = std::move(fixed);
+    return DialogRepairStatus::Repaired;
+}
 
 Result<std::vector<std::vector<DialogInput>>> chunkTurns(const std::vector<DialogInput> &turns, std::size_t maxChars) {
     if (turns.empty()) {
@@ -326,12 +440,7 @@ Result<DialogAssembled> assembleChunk(const std::vector<DialogInput> &turns, con
         // since both live on the ORIGINAL forced-alignment timeline.
         const double shiftSec = (static_cast<double>(pos) - static_cast<double>(sl.origStart)) / srD;
         const double shiftMs = shiftSec * 1000.0;
-        dst.mouth.reserve(dst.mouth.size() + sl.chars.size());
-        for (const auto &c : sl.chars) {
-            TextToViseme::CharTiming shifted = c;
-            shifted.startTimeMs = c.startTimeMs + shiftMs;
-            dst.mouth.push_back(shifted);
-        }
+        appendMouth(dst.mouth, sl.chars, shiftMs);
         dst.words.reserve(dst.words.size() + sl.words.size());
         for (const auto &w : sl.words) {
             dst.words.push_back(DialogWordTiming{w.word, w.start + shiftSec, w.end + shiftSec});
@@ -419,12 +528,7 @@ Result<DialogAssembled> concatChunks(const std::vector<DialogAssembled> &chunks)
                      chunk.totalSamples);
             }
 
-            dst.mouth.reserve(dst.mouth.size() + pc.mouth.size());
-            for (const auto &c : pc.mouth) {
-                TextToViseme::CharTiming shifted = c;
-                shifted.startTimeMs = c.startTimeMs + offsetMs;
-                dst.mouth.push_back(shifted);
-            }
+            appendMouth(dst.mouth, pc.mouth, offsetMs);
             const double offsetSec = static_cast<double>(offset) / static_cast<double>(sr);
             dst.words.reserve(dst.words.size() + pc.words.size());
             for (const auto &w : pc.words) {
