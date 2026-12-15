@@ -251,6 +251,7 @@ struct SpeechTrackSummary {
     int64_t invalidMouthSlots{0};
     SpeakerGazeCounts speaker;
 
+    void merge(const SpeechTrackSummary &published);
     void add(const SpeechTrackResult &built, const GazeTrack &gaze);
     void record(OperationSpan &span) const;
 };

@@ -31,6 +31,9 @@ class TextToViseme {
   public:
     TextToViseme() = default;
 
+    /// Shared by character reconstruction, dictionary lookup and saved-turn repair.
+    [[nodiscard]] static bool isWordCharacter(char c);
+
     /**
      * Load the CMU Pronouncing Dictionary from a file.
      *

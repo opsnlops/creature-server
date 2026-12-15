@@ -43,6 +43,24 @@ SpeechTrackInput baseInput(std::span<const uint8_t> mouthBytes, std::size_t mout
 
 } // namespace
 
+TEST(SpeechTrackBuilder, BatchSummaryCountsOnlyPublishedAnimations) {
+    SpeechTrackSummary batch;
+    SpeechTrackSummary animation;
+    animation.tracks = 3;
+    animation.speakingFrames = 150;
+    animation.speaker.planned = 5;
+    animation.panTracks = 2;
+    batch.merge(animation);
+    animation.tracks = 4;
+    EXPECT_EQ(batch.tracks, 3);
+    EXPECT_EQ(batch.speaker.planned, 5);
+    batch.merge(animation);
+    EXPECT_EQ(batch.tracks, 7);
+    EXPECT_EQ(batch.speakingFrames, 300);
+    EXPECT_EQ(batch.speaker.planned, 10);
+    EXPECT_EQ(batch.panTracks, 4);
+}
+
 TEST(SpeechTrackBuilder, SummaryCountsBuiltTracksAndPreservesEarlierGazeDecisions) {
     SpeechTrackSummary summary;
     GazeTrack first;

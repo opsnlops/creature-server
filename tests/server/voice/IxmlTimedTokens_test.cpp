@@ -41,11 +41,10 @@ TEST(IxmlTimedTokens, EmptyRoundTrips) {
     EXPECT_TRUE(parseTimedTokens("").empty());
 }
 
-TEST(IxmlTimedTokens, SkipsMalformedEntries) {
-    // Entries missing the two spaces are dropped (with a warning), not turned into
-    // garbage tokens. The well-formed neighbour still parses.
-    const auto parsed = parseTimedTokens("garbage;0.100 0.200 X;also-bad");
-    ASSERT_EQ(parsed.size(), 1u);
-    EXPECT_EQ(parsed[0].token, "X");
-    EXPECT_DOUBLE_EQ(parsed[0].start, 0.1);
+TEST(IxmlTimedTokens, RejectsIncompleteTracksWithoutInventingGaps) {
+    for (const auto *bad : {"garbage", "0.3junk 0.8 invalid", "0.3 0.8junk invalid", "0.3 0.8 ", "nan 0.8 invalid",
+                            "0.3 inf invalid", "0.8 0.3 reversed", ""}) {
+        EXPECT_TRUE(parseTimedTokens(std::string("0 0.3 one;") + bad + ";0.8 1 two").empty()) << bad;
+    }
+    EXPECT_TRUE(parseTimedTokens("0 0.3 one;").empty());
 }

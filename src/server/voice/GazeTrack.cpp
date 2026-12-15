@@ -155,6 +155,10 @@ GazeGeometry resolveGazeGeometry(const creatures::Creature &creature, const crea
     return geometry;
 }
 
+std::size_t speakerGapFrames(uint32_t msPerFrame) {
+    return std::max<std::size_t>(1, 400 / std::max<uint32_t>(1, msPerFrame));
+}
+
 std::vector<SpeakerSpan> buildSpeakerTimeline(const std::vector<std::string> &creatureIds,
                                               const std::vector<std::span<const uint8_t>> &mouthBytesPerCreature,
                                               std::size_t totalFrames, std::size_t gapToleranceFrames) {
@@ -163,9 +167,16 @@ std::vector<SpeakerSpan> buildSpeakerTimeline(const std::vector<std::string> &cr
         return spans;
     }
 
-    // Per creature, collapse the mouth-byte stream into runs, merging gaps
-    // shorter than the tolerance so between-word silence doesn't fragment a
-    // single turn into dozens of spans.
+    // Only bridge a pause if the whole scene is quiet. In a silent
+    // frame on this lane, any activity must belong to another speaker.
+    std::vector<bool> speaking(totalFrames);
+    for (const auto mouth : mouthBytesPerCreature) {
+        for (std::size_t f = 0; f < std::min(mouth.size(), totalFrames); ++f) {
+            if (mouth[f] != 0) {
+                speaking[f] = true;
+            }
+        }
+    }
     for (std::size_t c = 0; c < creatureIds.size(); ++c) {
         const auto &mouth = mouthBytesPerCreature[c];
         std::size_t runStart = std::numeric_limits<std::size_t>::max();
@@ -182,7 +193,7 @@ std::vector<SpeakerSpan> buildSpeakerTimeline(const std::vector<std::string> &cr
             }
             const bool runOpen = runStart != std::numeric_limits<std::size_t>::max();
             const bool gapExceeded = runOpen && (f - lastVoiced) > gapToleranceFrames;
-            if (runOpen && (gapExceeded || f == totalFrames)) {
+            if (runOpen && (gapExceeded || f == totalFrames || speaking[f])) {
                 spans.push_back(SpeakerSpan{runStart, lastVoiced + 1, creatureIds[c]});
                 runStart = std::numeric_limits<std::size_t>::max();
             }

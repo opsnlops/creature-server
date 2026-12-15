@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -446,7 +447,7 @@ void checkReturningSpeaker(bool punctuated, bool splitChunks) {
     const auto bBytes = mouthBytes(mouthCuesFor(b, viseme), frames);
     EXPECT_TRUE(std::all_of(aBytes.begin() + 34, aBytes.begin() + std::lround(a.words.back().start * 50),
                             [](auto byte) { return byte == 0; }));
-    const auto timeline = buildSpeakerTimeline({"A", "B"}, {aBytes, bBytes}, frames, 20);
+    const auto timeline = buildSpeakerTimeline({"A", "B"}, {aBytes, bBytes}, frames, speakerGapFrames(20));
     ASSERT_EQ(timeline.size(), 3u);
     EXPECT_EQ(timeline[0].creatureId, "A");
     EXPECT_EQ(timeline[1].creatureId, "B");
@@ -477,7 +478,7 @@ TEST(DialogRepair, RestoresMissingRestAndGazeWithoutChangingOtherShapes) {
     EXPECT_TRUE(std::all_of(a.begin() + 284, a.begin() + 1045, [](auto byte) { return byte == 0; }));
     EXPECT_NE(a[1046], 0);
 
-    const auto timeline = buildSpeakerTimeline({"A", "B"}, {a, b}, 1200, 20);
+    const auto timeline = buildSpeakerTimeline({"A", "B"}, {a, b}, 1200, speakerGapFrames(20));
     ASSERT_EQ(timeline.size(), 3u);
     EXPECT_EQ(timeline.back().creatureId, "A");
     EXPECT_EQ(timeline.back().startFrame, 1045u);
@@ -534,4 +535,73 @@ TEST(DialogRepair, RepairsAdjacentAndSeparateJoinsAcrossMergedCueEdges) {
     EXPECT_NE(bytes[260], 0);
     EXPECT_EQ(bytes.back(), 255);
     EXPECT_EQ(repairJoinedWords(cues, words, 5.5, viseme), DialogRepairStatus::Unchanged);
+}
+
+TEST(AssembleChunk, ShortInterruptionReturnsGazeToTheFirstSpeaker) {
+    using namespace creatures::voice;
+    const std::vector<DialogInput> turns{{"A", "a"}, {"B", "I"}, {"A", "back"}};
+    DialogResult dialog;
+    dialog.audioData.resize(kSR * 2 * 4);
+    ForcedAlignmentResult fa;
+    fa.words = {{"a", 0, 0.5}, {"I", 0.5, 0.6}, {"back", 0.6, 3.4}};
+    fa.characters = {{"a", 0, 0.5},   {" ", 0.5, 0.5}, {"I", 0.5, 0.6}, {" ", 0.6, 0.6},
+                     {"b", 0.6, 1.3}, {"a", 1.3, 2},   {"c", 2, 2.7},   {"k", 2.7, 3.4}};
+    auto result = assembleChunk(turns, dialog, fa);
+    ASSERT_TRUE(result.isSuccess());
+    const auto scene = result.getValue().value();
+    ASSERT_EQ(scene.perCreature.size(), 2u);
+    const auto frames = scene.totalSamples / (kSR / 50);
+    const TextToViseme viseme;
+    const auto a = mouthBytes(mouthCuesFor(scene.perCreature[0], viseme), frames);
+    const auto b = mouthBytes(mouthCuesFor(scene.perCreature[1], viseme), frames);
+    // 120 ms gap + a 100 ms reply + 120 ms gap is shorter than the normal pause tolerance.
+    const auto timeline = buildSpeakerTimeline({"A", "B"}, {a, b}, frames, speakerGapFrames(20));
+    ASSERT_EQ(timeline.size(), 3u);
+    EXPECT_EQ(timeline[0].endFrame, 25u);
+    EXPECT_EQ(timeline[1].creatureId, "B");
+    EXPECT_EQ(timeline[2].creatureId, "A");
+    EXPECT_EQ(timeline[2].startFrame, 42u);
+    GazeGeometry listener, left, right;
+    listener.creatureId = "listener";
+    listener.pan = ResolvedGazeAxis{0, -60, 60};
+    left.creatureId = "A";
+    left.x = -1;
+    left.z = 1;
+    right.creatureId = "B";
+    right.x = 1;
+    right.z = 1;
+    GazeOptions options;
+    options.ignoreTurnChance = 0;
+    std::mt19937 rng(293);
+    auto gaze = buildGazeTrack(listener, {left, right}, timeline, frames, 20, rng, options);
+    ASSERT_GT(gaze.panBytes.size(), 110u);
+    EXPECT_GT(gaze.panBytes[110], 128);
+}
+
+TEST(DialogRepair, RejectsInvalidShapeBeforeSplitting) {
+    using namespace creatures::voice;
+    const std::vector<DialogWordTiming> words{
+        {"one", 0, 0.2}, {"two", 0.4, 0.5}, {"three", 0.51, 0.6}, {"four", 0.9, 1}};
+    for (const auto &shape : std::vector<std::string>{"", "G", "XX", std::string(4096, 'B')}) {
+        std::vector<creatures::RhubarbMouthCue> cues{{0, 1, shape}};
+        EXPECT_EQ(repairJoinedWords(cues, words, 1, TextToViseme{}), DialogRepairStatus::Unverified);
+        ASSERT_EQ(cues.size(), 1u);
+        EXPECT_EQ(cues.front().value, shape);
+        const auto lane = savedDialogLane(1, {{1, "A", {{0, 1, shape}}}}, {{1, "A", words}});
+        ASSERT_TRUE(lane.mouthCues);
+        EXPECT_TRUE(lane.mouthCues->empty());
+        EXPECT_EQ(lane.timingIssue, "invalid_cues");
+    }
+}
+
+TEST(DialogRepair, BoundsTimesBeforeFrameConversion) {
+    const double huge = std::numeric_limits<double>::max();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    creatures::RhubarbSoundData sound{
+        {"", 0.1}, {{-huge, 0.02, "A"}, {0.04, huge, "B"}, {huge, huge, "E"}, {nan, 0.1, "C"}, {0, inf, "D"}}};
+    const creatures::SoundDataProcessor processor;
+    EXPECT_EQ(processor.processSoundData(sound, 20, 5), (std::vector<uint8_t>{5, 0, 180, 180, 180}));
+    EXPECT_EQ(processor.processSoundData(sound, 0, 5), std::vector<uint8_t>(5, 0));
+    EXPECT_TRUE(processor.processSoundData(sound, 20, 0).empty());
 }

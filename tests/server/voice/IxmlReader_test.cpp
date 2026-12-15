@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include "server/voice/DialogPipeline.h"
 #include "server/voice/IxmlReader.h"
 #include "server/voice/IxmlWriter.h"
 
@@ -292,4 +293,76 @@ TEST(IxmlReaderStructured, ScriptTurnsHandleNoSpeakerAndBlankLines) {
     EXPECT_EQ(turns[1].speaker, "Beaky");
     EXPECT_EQ(turns[1].text, "hi");
     EXPECT_TRUE(parseDialogScriptTurns("").empty());
+}
+
+TEST(IxmlReaderStructured, ChannelNumbersCannotWrapOrMatchByPrefix) {
+    for (const std::string channel : {"0", "17", "18", "65537", "1junk", "-1", " 1"}) {
+        const auto xml = "<WORD_ALIGNMENT><TRACK><CHANNEL_INDEX>" + channel +
+                         "</CHANNEL_INDEX><WORDS>0 1 hello</WORDS></TRACK></WORD_ALIGNMENT>";
+        EXPECT_TRUE(parseIxmlWordAlignment(xml).empty()) << channel;
+    }
+}
+
+TEST(IxmlReaderStructured, BrokenMiddleWordPreservesOriginalMotionAndOtherChannels) {
+    using namespace creatures::voice;
+    const auto words = parseIxmlWordAlignment(
+        "<WORD_ALIGNMENT><TRACK><CHANNEL_INDEX>1</CHANNEL_INDEX><WORDS>0 0.3 one;broken;0.8 1 two</WORDS></TRACK>"
+        "<TRACK><CHANNEL_INDEX>2</CHANNEL_INDEX><WORDS>0 0.3 one;0.8 1 two</WORDS></TRACK></WORD_ALIGNMENT>");
+    ASSERT_EQ(words.size(), 2u);
+    const std::vector<DialogLipsyncTrack> lips{{1, "A", {{0, 0.3, "B"}, {0.3, 0.8, "A"}, {0.8, 1, "D"}}},
+                                               {2, "B", {{0, 1, "D"}}}};
+    auto first = savedDialogLane(1, lips, words);
+    auto second = savedDialogLane(2, lips, words);
+    DialogPerCreature fresh;
+    DialogRepairSummary summary;
+    TextToViseme viseme;
+    summary.check(1, first, 1, viseme);
+    summary.check(2, second, 1, viseme);
+    summary.check(3, fresh, 1, viseme);
+    ASSERT_TRUE(first.mouthCues);
+    ASSERT_EQ(first.mouthCues->size(), 3u);
+    EXPECT_EQ(first.mouthCues->at(1).value, "A");
+    EXPECT_EQ(summary.checked, 2);
+    EXPECT_EQ(summary.repaired, 1);
+    EXPECT_EQ(summary.unverified, 1);
+    EXPECT_EQ(summary.outcomes, "1=invalid_words,2=repaired");
+}
+
+TEST(IxmlReaderStructured, RefusesRepeatedSectionsAndFields) {
+    const std::string row = "<TRACK><CHANNEL_INDEX>1</CHANNEL_INDEX><WORDS>0 1 one</WORDS></TRACK>";
+    const std::string section = "<WORD_ALIGNMENT>" + row + "</WORD_ALIGNMENT>";
+    EXPECT_TRUE(parseIxmlWordAlignment(section + section).empty());
+    const std::string lips = "<LIPSYNC><TRACK><CHANNEL_INDEX>1</CHANNEL_INDEX><CUES>0 1 A</CUES></TRACK></LIPSYNC>";
+    EXPECT_TRUE(parseIxmlLipsync(lips + lips).empty());
+    EXPECT_TRUE(parseIxmlLipsync("<LIPSYNC><TRACK><CHANNEL_INDEX>1</CHANNEL_INDEX><CHANNEL_INDEX>2</CHANNEL_INDEX>"
+                                 "<CUES>0 1 A</CUES></TRACK></LIPSYNC>")
+                    .empty());
+    const auto words = parseIxmlWordAlignment("<WORD_ALIGNMENT><TRACK><CHANNEL_INDEX>1</CHANNEL_INDEX>"
+                                              "<WORDS>0 1 one</WORDS><WORDS>0 1 two</WORDS></TRACK></WORD_ALIGNMENT>");
+    ASSERT_EQ(words.size(), 1u);
+    EXPECT_TRUE(words.front().words.empty());
+}
+
+TEST(IxmlReaderStructured, MissingWordSeparatorCannotEraseInterveningMotion) {
+    using namespace creatures::voice;
+    const auto words =
+        parseIxmlWordAlignment("<WORD_ALIGNMENT><TRACK><CHANNEL_INDEX>1</CHANNEL_INDEX>"
+                               "<WORDS>0 0.3 one0.3 0.8 middle;0.8 1 two</WORDS></TRACK></WORD_ALIGNMENT>");
+    ASSERT_EQ(words.size(), 1u);
+    std::vector<creatures::RhubarbMouthCue> cues{{0, 1, "B"}};
+    EXPECT_EQ(repairJoinedWords(cues, words.front().words, 1, TextToViseme{}), DialogRepairStatus::Unverified);
+    ASSERT_EQ(cues.size(), 1u);
+    EXPECT_EQ(cues.front().end, 1);
+}
+
+TEST(IxmlReaderExtract, IgnoresTimingOutsideDeclaredRiffSize) {
+    const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = std::filesystem::temp_directory_path() / ("trailing-ixml-" + std::to_string(unique) + ".wav");
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write("RIFF\004\0\0\0WAVEiXML\002\0\0\0xx", 22);
+    }
+    EXPECT_FALSE(readIxmlChunk(path));
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
 }

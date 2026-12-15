@@ -705,10 +705,24 @@ The WAV stays byte-for-byte intact, including its original `LIPSYNC`. Future
 re-renders repeat the correction. Rendering from a promoted take also checks
 the saved cues before writing a new WAV.
 
-Read `failures`, `repaired_lanes` and `unverified_lanes` from the JSON string
-in the completed job's `result` field.
-The counts cover successfully published animations. Unverified lanes lack
-usable matching timing and retain the usual lip-sync or track fallback.
+A reply from another creature splits a pause even when the original
+speaker returns within 400 ms. Short pauses with no reply still count as
+one turn.
+
+Read `failures`, `checked_lanes`, `repaired_lanes` and `unverified_lanes`
+from the JSON string in the completed job's `result` field. The counts
+include only published animations. Checked lanes include both repaired
+and unverified lanes. Fresh synthesis is excluded. Inspect the
+`StageRerender.animation` span for `animation.id`, `stage.id` and
+`rerender.channel_outcomes` to see which channels changed or were skipped.
+
+Repair requires one channel owner, one usable cue track and one complete
+word track. If the words are missing, malformed or ambiguous, the worker
+keeps the original cues. Without usable cues or unique ownership, stage
+re-rendering recovers motion from the saved track. A promoted file with
+no usable cues triggers the prior-render fallback. Both the dialog WAV
+writer and the reader enforce a 1 MiB iXML payload limit.
+
 For a whole stage use `POST /api/v1/stage/{id}/rerender` with `{}` so even
 animations whose stage has not changed are included.
 

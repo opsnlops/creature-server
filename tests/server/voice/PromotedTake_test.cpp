@@ -155,3 +155,44 @@ TEST_F(PromotedTakeTest, ReadsAPriorRenderAndDropsItsMusicTail) {
     EXPECT_EQ(loaded.getValue()->totalSamples, 2400u);
     EXPECT_EQ(loaded.getValue()->perCreature[0].pcm, beaky.pcm);
 }
+
+TEST_F(PromotedTakeTest, MatchesReorderedTracksAndRefusesAmbiguousTiming) {
+    using namespace creatures::voice;
+    DialogAssembled original;
+    original.totalSamples = 48000;
+    for (const auto &id : {"A", "B", "C"}) {
+        DialogPerCreature lane;
+        lane.voiceId = id;
+        lane.pcm.assign(original.totalSamples, 100);
+        original.perCreature.push_back(std::move(lane));
+    }
+    WavProvenance p;
+    p.tracks = {{1, "A"}, {2, "B"}, {3, "C"}};
+    p.lipsync = {{3, "C", {{0, 1, "A"}}}, {1, "A", {{0, 1, "B"}}}, {2, "B", {{0, 1, "D"}}}, {3, "C", {{0, 1, "F"}}}};
+    const std::vector<DialogWordTiming> words{{"one", 0, 0.3}, {"two", 0.8, 1}};
+    p.wordAlignment = {{2, "B", words}, {1, "A", {{"one", 0, 1}}}, {3, "C", words}, {1, "A", words}};
+    ASSERT_TRUE(writeDialogWav(original, {{"A", 1}, {"B", 2}, {"C", 3}}, root_ / "test.wav", nullptr, &p).isSuccess());
+    EXPECT_FALSE(loadAssembledTakeFromPromotedFile("test.wav", {{1, "A"}, {1, "B"}}).isSuccess());
+    EXPECT_FALSE(loadAssembledTakeFromPromotedFile("test.wav", {{1, "A"}, {2, "A"}}).isSuccess());
+    EXPECT_FALSE(loadAssembledTakeFromPromotedFile("test.wav", {{3, "C"}}).isSuccess());
+    const auto loaded = loadAssembledTakeFromPromotedFile("test.wav", {{3, "C"}, {2, "B"}, {1, "A"}});
+    ASSERT_TRUE(loaded.isSuccess());
+    auto scene = loaded.getValue().value();
+    ASSERT_EQ(scene.perCreature.size(), 3u);
+    DialogRepairSummary summary;
+    for (std::size_t i = 0; i < scene.perCreature.size(); ++i) {
+        auto &lane = scene.perCreature[i];
+        ASSERT_TRUE(lane.mouthCues);
+        EXPECT_EQ(lane.pcm, original.perCreature[i].pcm);
+        summary.check(static_cast<uint16_t>(i + 1), lane, 1, TextToViseme{});
+    }
+    EXPECT_TRUE(scene.perCreature[0].words.empty());
+    ASSERT_EQ(scene.perCreature[0].mouthCues->size(), 1u);
+    EXPECT_EQ(scene.perCreature[0].mouthCues->front().value, "B");
+    EXPECT_EQ(scene.perCreature[1].words, words);
+    EXPECT_TRUE(scene.perCreature[2].mouthCues->empty());
+    EXPECT_EQ(summary.outcomes, "1=duplicate_words,2=repaired,3=duplicate_cues");
+    EXPECT_EQ(summary.checked, 3);
+    EXPECT_EQ(summary.unverified, 2);
+    EXPECT_EQ(summary.repaired, 1);
+}

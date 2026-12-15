@@ -1314,42 +1314,50 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
     }
 
     std::size_t succeeded = 0;
-    std::size_t repairedLanes = 0;
-    std::size_t unverifiedLanes = 0;
+    voice::DialogRepairSummary publishedRepairs;
     std::shared_ptr<voice::TextToViseme> viseme;
     std::vector<std::string> failures;
     voice::SpeechTrackSummary summary;
 
-    for (std::size_t index = 0; index < animationIds.size(); ++index) {
-        const auto &animationId = animationIds[index];
-        updateProgress(static_cast<float>(index) / static_cast<float>(animationIds.size()));
-
-        auto animationResult = creatures::db->getAnimation(animationId, jobState.span);
+    auto rerender = [&](const std::string &animationId, const std::shared_ptr<OperationSpan> &animationSpan) {
+        voice::SpeechTrackSummary builtTracks;
+        voice::DialogRepairSummary repairs;
+        if (animationSpan) {
+            animationSpan->setAttribute("animation.id", animationId);
+        }
+        auto failAnimation = [&](const std::string &message, ServerError::Code code = ServerError::InvalidData) {
+            recordSpanError(animationSpan, message, "StageRerenderError", code);
+            failures.push_back(message);
+        };
+        auto animationResult = creatures::db->getAnimation(animationId, animationSpan);
         if (!animationResult.isSuccess()) {
-            failures.push_back(fmt::format("{}: {}", animationId, animationResult.getError()->getMessage()));
-            continue;
+            failAnimation(fmt::format("{}: {}", animationId, animationResult.getError()->getMessage()),
+                          animationResult.getError()->getCode());
+            return;
         }
         auto animation = animationResult.getValue().value();
 
         const auto msPerFrame = animation.metadata.milliseconds_per_frame;
         const auto totalFrames = static_cast<std::size_t>(animation.metadata.number_of_frames);
         if (msPerFrame == 0 || totalFrames == 0) {
-            failures.push_back(fmt::format("{}: animation has no usable frame timing", animationId));
-            continue;
+            failAnimation(fmt::format("{}: animation has no usable frame timing", animationId));
+            return;
         }
 
         // Which stage to aim against: the request's, or the one this animation
         // was originally rendered with.
         const std::string stageId = requestedStageId.empty() ? animation.metadata.source_stage_id : requestedStageId;
+        if (animationSpan)
+            animationSpan->setAttribute("stage.id", stageId);
         if (stageId.empty()) {
-            failures.push_back(fmt::format("{}: no stage to re-render against", animationId));
-            continue;
+            failAnimation(fmt::format("{}: no stage to re-render against", animationId));
+            return;
         }
-        auto stageResult = creatures::db->getStage(stageId, jobState.span);
+        auto stageResult = creatures::db->getStage(stageId, animationSpan);
         if (!stageResult.isSuccess()) {
-            failures.push_back(
-                fmt::format("{}: stage {}: {}", animationId, stageId, stageResult.getError()->getMessage()));
-            continue;
+            failAnimation(fmt::format("{}: stage {}: {}", animationId, stageId, stageResult.getError()->getMessage()),
+                          stageResult.getError()->getCode());
+            return;
         }
         const auto stage = stageResult.getValue().value();
         const auto placements = creatures::stagePlacements(stage);
@@ -1363,90 +1371,67 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
         // the loop author left the beak open.
         std::unordered_map<std::string, std::vector<uint8_t>> mouthByCreature;
         std::string mouthSource = "scrape";
-        std::size_t repaired = 0;
-        std::size_t verified = 0;
-
+        std::vector<voice::DialogLipsyncTrack> lipsyncTracks;
+        std::vector<voice::DialogWordTrack> wordTracks;
         if (!animation.metadata.sound_file.empty()) {
-            // Map audio channel -> creature id once, so the per-lipsync-track
-            // lookup below is a hash hit rather than a database round trip
-            // inside a nested loop.
-            std::unordered_map<uint16_t, std::string> creatureByChannel;
-            for (const auto &track : animation.tracks) {
-                if (track.creature_id.empty()) {
-                    continue;
-                }
-                auto creatureResult = creatures::db->getCreature(track.creature_id, jobState.span);
-                if (creatureResult.isSuccess() && creatureResult.getValue().has_value()) {
-                    creatureByChannel.emplace(creatureResult.getValue().value().audio_channel, track.creature_id);
-                }
-            }
-
-            const auto soundRoot = config->getSoundFileLocation();
-            // resolveSoundInRoot takes a BARE FILENAME and searches for it
-            // recursively; it rejects anything carrying a path component as a
-            // traversal attempt. `sound_file` is stored with its subdirectory
-            // ("dialog/scene-abc123.wav"), so handing it over unchanged always
-            // returned nullopt and this whole iXML branch was dead — every
-            // dialog re-render silently fell through to scraping the mouth
-            // slot, which is the lossy path the design calls a last resort.
-            const std::string soundBasename = std::filesystem::path(animation.metadata.sound_file).filename().string();
-            if (auto resolved = creatures::audio::resolveSoundInRoot(soundRoot, soundBasename)) {
+            // resolveSoundInRoot accepts a bare filename, even for dialog/<name>.wav.
+            const auto basename = std::filesystem::path(animation.metadata.sound_file).filename().string();
+            if (auto resolved = creatures::audio::resolveSoundInRoot(config->getSoundFileLocation(), basename)) {
                 if (auto ixml = voice::readIxmlChunk(*resolved)) {
-                    const auto lipsyncTracks = voice::parseIxmlLipsync(*ixml);
-                    const auto wordTracks = voice::parseIxmlWordAlignment(*ixml);
-                    // Match by channel, never by track order. Ambiguous tracks
-                    // cannot establish which timing belongs to a mouth.
-                    std::unordered_map<uint16_t, const voice::DialogWordTrack *> wordsByChannel;
-                    for (const auto &track : wordTracks) {
-                        if (!wordsByChannel.emplace(track.channel, &track).second) {
-                            wordsByChannel[track.channel] = nullptr;
-                        }
-                    }
-                    std::unordered_map<uint16_t, int> cueCounts;
-                    for (const auto &track : lipsyncTracks) {
-                        ++cueCounts[track.channel];
-                    }
-                    creatures::SoundDataProcessor processor;
-                    for (const auto &lipsync : lipsyncTracks) {
-                        auto channelIt = creatureByChannel.find(lipsync.channel);
-                        if (channelIt == creatureByChannel.end()) {
-                            continue;
-                        }
-                        RhubarbSoundData snd;
-                        snd.metadata.duration =
-                            static_cast<double>(totalFrames) * static_cast<double>(msPerFrame) / 1000.0;
-                        snd.metadata.soundFile = animation.metadata.sound_file;
-                        snd.mouthCues.reserve(lipsync.cues.size());
-                        for (const auto &cue : lipsync.cues) {
-                            RhubarbMouthCue converted;
-                            converted.start = cue.start;
-                            converted.end = cue.end;
-                            converted.value = cue.shape;
-                            snd.mouthCues.push_back(converted);
-                        }
-                        // #293: use the same channel's preserved timing to recover
-                        // a bridged turn before building either motion or gaze.
-                        const auto *words = wordsByChannel[lipsync.channel];
-                        if (words && cueCounts[lipsync.channel] == 1) {
-                            if (!viseme) {
-                                viseme = getDialogTextToViseme();
-                            }
-                            const auto status =
-                                voice::repairJoinedWords(snd.mouthCues, words->words, snd.metadata.duration, *viseme);
-                            verified += status != voice::DialogRepairStatus::Unverified;
-                            repaired += status == voice::DialogRepairStatus::Repaired;
-                        }
-                        mouthByCreature[channelIt->second] = processor.processSoundData(snd, msPerFrame, totalFrames);
-                    }
-                    if (!mouthByCreature.empty()) {
-                        mouthSource = repaired ? "ixml+word_alignment" : "ixml";
-                    }
+                    lipsyncTracks = voice::parseIxmlLipsync(*ixml);
+                    wordTracks = voice::parseIxmlWordAlignment(*ixml);
                 }
             }
         }
 
+        // Establish ownership before matching any cues. When two creatures
+        // claim a channel, both fall back to their individual saved tracks.
+        std::unordered_map<std::string, creatures::Creature> participants;
+        std::unordered_map<uint16_t, std::size_t> owners;
+        for (const auto &track : animation.tracks) {
+            if (track.creature_id.empty() || participants.contains(track.creature_id))
+                continue;
+            auto creature = creatures::db->getCreature(track.creature_id, animationSpan);
+            if (!creature.isSuccess()) {
+                failAnimation(fmt::format("{}: creature {}: {}", animationId, track.creature_id,
+                                          creature.getError()->getMessage()),
+                              creature.getError()->getCode());
+                return;
+            }
+            const auto it = participants.emplace(track.creature_id, creature.getValue().value()).first;
+            ++owners[it->second.audio_channel];
+        }
+        const double duration = static_cast<double>(totalFrames) * msPerFrame / 1000.0;
+        const creatures::SoundDataProcessor processor;
+        for (const auto &[id, creature] : participants) {
+            const auto channel = creature.audio_channel;
+            if (owners.at(channel) != 1) {
+                repairs.skip(channel, "duplicate_owner");
+                continue;
+            }
+            auto lane = voice::savedDialogLane(channel, lipsyncTracks, wordTracks);
+            if (lane.mouthCues->empty()) {
+                repairs.skip(channel, lane.timingIssue);
+                continue;
+            }
+            if (!viseme)
+                viseme = getDialogTextToViseme();
+            repairs.check(channel, lane, duration, *viseme);
+            RhubarbSoundData snd{{animation.metadata.sound_file, duration}, std::move(*lane.mouthCues)};
+            mouthByCreature[id] = processor.processSoundData(snd, msPerFrame, totalFrames);
+        }
+        if (!mouthByCreature.empty()) {
+            mouthSource = repairs.repaired ? "ixml+word_alignment" : "ixml";
+        }
+        if (animationSpan) {
+            repairs.record(*animationSpan, "rerender");
+            animationSpan->setAttribute("rerender.mouth_source", mouthSource);
+        }
+
         // Rebuild every track.
         std::mt19937 rng(static_cast<uint32_t>(animation.metadata.render_seed));
+        if (animationSpan)
+            voice::recordRenderSeed(*animationSpan, animation.metadata.render_seed);
         if (jobState.span && animationIds.size() == 1) {
             voice::recordRenderSeed(*jobState.span, animation.metadata.render_seed);
         }
@@ -1456,12 +1441,15 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
         std::vector<voice::GazeGeometry> geometries;
         std::unordered_map<std::string, std::size_t> geometryByCreature;
         for (const auto &placement : placements) {
-            auto creatureResult = creatures::db->getCreature(placement.creature_id, jobState.span);
-            if (!creatureResult.isSuccess() || !creatureResult.getValue().has_value()) {
-                continue;
+            auto it = participants.find(placement.creature_id);
+            if (it == participants.end()) {
+                auto result = creatures::db->getCreature(placement.creature_id, animationSpan);
+                if (!result.isSuccess())
+                    continue;
+                it = participants.emplace(placement.creature_id, result.getValue().value()).first;
             }
             geometryByCreature.emplace(placement.creature_id, geometries.size());
-            geometries.push_back(voice::resolveGazeGeometry(creatureResult.getValue().value(), placement));
+            geometries.push_back(voice::resolveGazeGeometry(it->second, placement));
         }
 
         creatures::Animation rebuilt = animation;
@@ -1480,11 +1468,7 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
             if (track.creature_id.empty() || mouthByCreature.count(track.creature_id)) {
                 continue;
             }
-            auto creatureResult = creatures::db->getCreature(track.creature_id, jobState.span);
-            if (!creatureResult.isSuccess() || !creatureResult.getValue().has_value()) {
-                continue;
-            }
-            const std::size_t slot = creatures::resolvedMouthSlot(creatureResult.getValue().value());
+            const std::size_t slot = creatures::resolvedMouthSlot(participants.at(track.creature_id));
             std::vector<uint8_t> scraped;
             scraped.reserve(track.frames.size());
             for (const auto &encoded : track.frames) {
@@ -1514,14 +1498,11 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
             timelineMouths.emplace_back(stored);
         }
 
-        // An empty timeline means nobody is recorded as speaking, so no
-        // creature would ever re-aim. That's an unusable re-render, not a
-        // quiet no-op — fail loudly rather than write a scene where everyone
-        // stares straight ahead.
-
-        const std::size_t gapTolerance = std::max<std::size_t>(1, 400 / std::max<uint32_t>(1, msPerFrame));
+        const std::size_t gapTolerance = voice::speakerGapFrames(msPerFrame);
         const auto timeline = voice::buildSpeakerTimeline(timelineIds, timelineMouths, totalFrames, gapTolerance);
 
+        if (animationSpan)
+            animationSpan->setAttribute("rerender.speaker_spans", static_cast<int64_t>(timeline.size()));
         bool trackFailure = false;
         for (const auto &track : animation.tracks) {
             // Fixture tracks and anything without a creature pass through
@@ -1531,13 +1512,7 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
                 continue;
             }
 
-            auto creatureResult = creatures::db->getCreature(track.creature_id, jobState.span);
-            if (!creatureResult.isSuccess() || !creatureResult.getValue().has_value()) {
-                failures.push_back(fmt::format("{}: creature {} not found", animationId, track.creature_id));
-                trackFailure = true;
-                break;
-            }
-            const auto creature = creatureResult.getValue().value();
+            const auto &creature = participants.at(track.creature_id);
 
             // Replay the recorded loop choices so the body motion is
             // reproduced rather than re-drawn.
@@ -1545,7 +1520,7 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
                 animation.metadata.source_render_choices.begin(), animation.metadata.source_render_choices.end(),
                 [&](const creatures::CreatureRenderChoice &c) { return c.creature_id == track.creature_id; });
             if (choiceIt == animation.metadata.source_render_choices.end()) {
-                failures.push_back(fmt::format(
+                failAnimation(fmt::format(
                     "{}: no recorded render choices for creature {} — this animation predates them and can't be "
                     "re-rendered without changing its body motion",
                     animationId, track.creature_id));
@@ -1558,7 +1533,7 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
                 if (loopAnimationId.empty()) {
                     return {};
                 }
-                auto loopResult = creatures::db->getAnimation(loopAnimationId, jobState.span);
+                auto loopResult = creatures::db->getAnimation(loopAnimationId, animationSpan);
                 if (!loopResult.isSuccess()) {
                     return loopResult.getError()->getMessage();
                 }
@@ -1576,12 +1551,12 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
 
             std::vector<std::vector<uint8_t>> baseFrames;
             if (auto err = loadLoopFrames(choiceIt->speech_loop_animation_id, baseFrames); !err.empty()) {
-                failures.push_back(fmt::format("{}: speech loop for {}: {}", animationId, track.creature_id, err));
+                failAnimation(fmt::format("{}: speech loop for {}: {}", animationId, track.creature_id, err));
                 trackFailure = true;
                 break;
             }
             if (baseFrames.empty()) {
-                failures.push_back(
+                failAnimation(
                     fmt::format("{}: speech loop for {} decoded to zero frames", animationId, track.creature_id));
                 trackFailure = true;
                 break;
@@ -1624,19 +1599,20 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
 
             auto trackResult = voice::buildSpeechTrack(trackInput, trackOptions);
             if (!trackResult.isSuccess()) {
-                failures.push_back(fmt::format("{}: {}", animationId, trackResult.getError()->getMessage()));
+                failAnimation(fmt::format("{}: {}", animationId, trackResult.getError()->getMessage()),
+                              trackResult.getError()->getCode());
                 trackFailure = true;
                 break;
             }
             auto built = trackResult.getValue().value();
-            summary.add(built, gaze);
+            builtTracks.add(built, gaze);
             // Keep the track's identity — this is the same track, re-motioned.
             built.track.id = track.id;
             rebuilt.tracks.push_back(std::move(built.track));
         }
 
         if (trackFailure) {
-            continue;
+            return;
         }
 
         // Re-stamp the stage provenance. The sound file, script provenance,
@@ -1644,31 +1620,55 @@ void JobWorker::handleStageRerenderJob(JobState &jobState) {
         rebuilt.metadata.source_stage_id = stage.id;
         rebuilt.metadata.source_stage_updated_at = stage.updated_at;
 
+        if (animationSpan)
+            builtTracks.record(*animationSpan);
         auto published =
-            creatures::storage::publishAnimation(creatures::animationToJson(rebuilt).dump(), jobState.span);
+            creatures::storage::publishAnimation(creatures::animationToJson(rebuilt).dump(), animationSpan);
         if (!published.isSuccess()) {
-            failures.push_back(fmt::format("{}: {}", animationId, published.getError()->getMessage()));
-            continue;
+            failAnimation(fmt::format("{}: {}", animationId, published.getError()->getMessage()),
+                          published.getError()->getCode());
+            return;
         }
 
         info("Stage re-render {}: rebuilt animation {} against stage '{}' ({} tracks, mouth source: {})",
              jobState.jobId, animationId, stage.title, rebuilt.tracks.size(), mouthSource);
-        repairedLanes += repaired;
-        unverifiedLanes += mouthByCreature.size() - verified;
+        if (animationSpan)
+            animationSpan->setSuccess();
+        // The batch summary counts only motion that reached storage.
+        summary.merge(builtTracks);
+        publishedRepairs.checked += repairs.checked;
+        publishedRepairs.repaired += repairs.repaired;
+        publishedRepairs.unverified += repairs.unverified;
         ++succeeded;
+    };
+
+    for (std::size_t index = 0; index < animationIds.size(); ++index) {
+        const auto &animationId = animationIds[index];
+        updateProgress(static_cast<float>(index) / static_cast<float>(animationIds.size()));
+
+        auto animationSpan =
+            creatures::observability->createChildOperationSpan("StageRerender.animation", jobState.span);
+        try {
+            rerender(animationId, animationSpan);
+        } catch (const std::exception &e) {
+            if (animationSpan)
+                animationSpan->recordException(e);
+            recordSpanError(animationSpan, e.what(), "std::exception", ServerError::InternalError);
+            throw;
+        }
     }
 
     updateProgress(1.0f);
 
     nlohmann::json result;
     result["rerendered"] = succeeded;
-    result["repaired_lanes"] = repairedLanes;
-    result["unverified_lanes"] = unverifiedLanes;
+    result["checked_lanes"] = publishedRepairs.checked;
+    result["repaired_lanes"] = publishedRepairs.repaired;
+    result["unverified_lanes"] = publishedRepairs.unverified;
     result["requested"] = animationIds.size();
     result["failures"] = failures;
     if (jobState.span) {
-        jobState.span->setAttribute("rerender.unverified_lanes", static_cast<int64_t>(unverifiedLanes));
-        jobState.span->setAttribute("rerender.repaired_lanes", static_cast<int64_t>(repairedLanes));
+        publishedRepairs.record(*jobState.span, "rerender");
         summary.record(*jobState.span);
         jobState.span->setAttribute("rerender.succeeded", static_cast<int64_t>(succeeded));
         jobState.span->setAttribute("rerender.failed", static_cast<int64_t>(failures.size()));
@@ -2300,18 +2300,19 @@ void JobWorker::handleDialogJob(JobState &jobState) {
     // Promoted WAVs may also predate #293. Repair once so the new
     // embedded LIPSYNC and the animation use identical cues.
     auto viseme = getDialogTextToViseme();
-    std::size_t repairedLanes = 0;
+    voice::DialogRepairSummary repairs;
     for (auto &lane : assembled.perCreature) {
-        if (lane.mouthCues &&
-            voice::repairJoinedWords(*lane.mouthCues, lane.words,
-                                     static_cast<double>(assembled.totalSamples) / assembled.sampleRate,
-                                     *viseme) == voice::DialogRepairStatus::Repaired) {
-            ++repairedLanes;
+        if (!lane.mouthCues)
+            continue;
+        const auto channel = voiceToChannel.find(lane.voiceId);
+        if (channel == voiceToChannel.end()) {
+            return failJob("promoted take has no matching audio channel");
         }
+        repairs.check(channel->second, lane, static_cast<double>(assembled.totalSamples) / assembled.sampleRate,
+                      *viseme);
     }
-    if (jobState.span) {
-        jobState.span->setAttribute("dialog.repaired_lanes", static_cast<int64_t>(repairedLanes));
-    }
+    if (jobState.span)
+        repairs.record(*jobState.span, "dialog");
 
     // Build embedded provenance for permanent renders so an otherwise anonymous
     // dialog/<uuid>.wav can be traced back to its script (#47). Ad-hoc and
@@ -2600,7 +2601,7 @@ void JobWorker::handleDialogJob(JobState &jobState) {
             timelineIds.push_back(cti.creatureId);
             timelineMouths.emplace_back(cti.mouthBytes);
         }
-        const std::size_t gapTolerance = std::max<std::size_t>(1, 400 / std::max<uint32_t>(1, *msPerFrame));
+        const std::size_t gapTolerance = voice::speakerGapFrames(*msPerFrame);
         const auto timeline = voice::buildSpeakerTimeline(timelineIds, timelineMouths, totalFrames, gapTolerance);
 
         std::size_t aimedCreatures = 0;

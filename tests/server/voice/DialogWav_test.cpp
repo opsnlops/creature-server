@@ -354,3 +354,20 @@ TEST_F(DialogWavTest, MapEntriesForAbsentVoicesAreIgnored) {
     // Lane 4 (channel 5) should be zero — voice-C wasn't in the scene.
     EXPECT_EQ(readS16LE(bytes, 44 + 4 * 2), 0);
 }
+
+TEST_F(DialogWavTest, EnforcesReaderLimitBeforeOpeningDestination) {
+    using namespace creatures::voice;
+    WavProvenance p;
+    p.script = {{"A", "a"}};
+    const auto overhead = buildIxml(p, 17).size() - 1;
+    ASSERT_LT(overhead, kMaxIxmlPayloadBytes);
+    p.script.front().text.assign(kMaxIxmlPayloadBytes - overhead, 'a');
+    const VoiceChannelMap channels{{"voice-A", 1}, {"voice-B", 2}};
+    ASSERT_TRUE(writeDialogWav(twoVoiceFixture(), channels, tmpPath_, nullptr, &p).isSuccess());
+    const auto before = readIxmlChunk(tmpPath_);
+    ASSERT_TRUE(before);
+    ASSERT_EQ(before->size(), kMaxIxmlPayloadBytes);
+    p.script.front().text += "x";
+    EXPECT_FALSE(writeDialogWav(twoVoiceFixture(), channels, tmpPath_, nullptr, &p).isSuccess());
+    EXPECT_EQ(readIxmlChunk(tmpPath_), before);
+}

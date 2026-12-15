@@ -58,7 +58,9 @@ Result<void> writeDialogWav(const DialogAssembled &assembled, const VoiceChannel
                             const std::filesystem::path &outPath, std::shared_ptr<OperationSpan> parentSpan,
                             const WavProvenance *provenance, std::span<const int16_t> backgroundMusic) {
     const auto playbackSamples = dialogPlaybackSampleCount(assembled, backgroundMusic);
-    auto span = creatures::observability->createChildOperationSpan("DialogWav.writeDialogWav", parentSpan);
+    auto span = creatures::observability
+                    ? creatures::observability->createChildOperationSpan("DialogWav.writeDialogWav", parentSpan)
+                    : nullptr;
     if (span) {
         span->setAttribute("wav.path", outPath.string());
         span->setAttribute("wav.voices", static_cast<int64_t>(assembled.perCreature.size()));
@@ -162,19 +164,30 @@ Result<void> writeDialogWav(const DialogAssembled &assembled, const VoiceChannel
     // ---- Optional iXML provenance chunk (issue #47). Built up front so its
     // size can be folded into the RIFF container size. Appended after `data`;
     // every server-side reader honors the `data` size and ignores trailing
-    // chunks. If a (near-4 GiB) scene would overflow the 32-bit RIFF size field
-    // once the chunk is added, we drop the metadata rather than fail the render —
-    // the audio is what matters — and log it.
+    // chunks. Check both limits before opening the destination so a render
+    // cannot silently lose the timing needed for subsequent motion repairs.
     std::vector<uint8_t> ixmlChunk;
     if (provenance && !provenance->empty()) {
         // Emit a complete 17-track TRACK_LIST (one per interleaved channel) so
         // Wave Agent / DAWs show the per-lane names (#51 follow-up).
-        ixmlChunk = makeIxmlChunk(buildIxml(*provenance, creatures::rtp::CHANNEL_COUNT));
+        const auto document = buildIxml(*provenance, creatures::rtp::CHANNEL_COUNT);
+        if (span)
+            span->setAttribute("wav.ixml_payload_bytes", static_cast<int64_t>(document.size()));
+        if (document.size() > kMaxIxmlPayloadBytes) {
+            const auto msg = fmt::format("Dialog iXML size {} exceeds the {} byte reader limit", document.size(),
+                                         kMaxIxmlPayloadBytes);
+            error(msg);
+            recordSpanError(span, msg, "DialogMetadataTooLarge", ServerError::InvalidData);
+            return ServerError(ServerError::InvalidData, msg);
+        }
+        ixmlChunk = makeIxmlChunk(document);
         const std::uint64_t withIxml = 36ull + dataBytes64 + ixmlChunk.size();
         if (withIxml > std::numeric_limits<std::uint32_t>::max()) {
-            warn("writeDialogWav: scene too large to also carry a {}-byte iXML chunk; writing without provenance",
-                 ixmlChunk.size());
-            ixmlChunk.clear();
+            const auto msg =
+                fmt::format("Dialog WAV with {}-byte iXML chunk exceeds the RIFF size limit", ixmlChunk.size());
+            error(msg);
+            recordSpanError(span, msg, "DialogWavTooLarge", ServerError::InvalidData);
+            return ServerError(ServerError::InvalidData, msg);
         }
     }
     const auto riffChunkSize = static_cast<std::uint32_t>(36 + dataBytes + ixmlChunk.size());

@@ -116,12 +116,14 @@ std::string TextToViseme::arpabetToViseme(const std::string &phoneme) {
     return "X";
 }
 
+bool TextToViseme::isWordCharacter(char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '\''; }
+
 std::string TextToViseme::normalizeWord(const std::string &word) {
     std::string normalized;
     normalized.reserve(word.size());
 
     for (char c : word) {
-        if (std::isalpha(static_cast<unsigned char>(c)) || c == '\'') {
+        if (isWordCharacter(c)) {
             normalized.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
         }
     }
@@ -386,7 +388,7 @@ std::vector<RhubarbMouthCue> TextToViseme::charTimingsToMouthCues(const std::vec
             continue;
         }
 
-        if (std::isalpha(static_cast<unsigned char>(c)) || c == '\'') {
+        if (isWordCharacter(c)) {
             if (currentWord.empty()) {
                 wordStart = charStartSec;
             }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <base64.hpp>
+#include <cmath>
 
 #include "server/namespace-stuffs.h"
 #include "util/helpers.h"
@@ -18,17 +19,24 @@ std::vector<uint8_t> SoundDataProcessor::processSoundData(const RhubarbSoundData
     // Initialize output array with zeros (mouth closed)
     std::vector<uint8_t> byteData(targetFrameCount, 0);
 
-    // Map each cue's time range to frame indices
-    for (const auto &cue : soundData.mouthCues) {
-        // Convert time in seconds to frame indices
-        // Clamp to valid range [0, targetFrameCount)
-        const auto startFrameRaw =
-            static_cast<int64_t>((cue.start * 1000.0) / static_cast<double>(millisecondsPerFrame));
-        const auto endFrameRaw = static_cast<int64_t>((cue.end * 1000.0) / static_cast<double>(millisecondsPerFrame));
+    if (millisecondsPerFrame == 0 || targetFrameCount == 0)
+        return byteData;
 
-        const size_t startFrame = std::max(int64_t{0}, std::min(static_cast<int64_t>(targetFrameCount), startFrameRaw));
-        const size_t endFrame =
-            std::max(static_cast<int64_t>(startFrame), std::min(static_cast<int64_t>(targetFrameCount), endFrameRaw));
+    // Bound the floating-point result first. Even a finite timestamp may
+    // overflow when scaled to milliseconds.
+    const auto frame = [&](double time) -> size_t {
+        const double index = time * 1000.0 / millisecondsPerFrame;
+        if (index <= 0)
+            return 0;
+        if (index >= static_cast<double>(targetFrameCount))
+            return targetFrameCount;
+        return static_cast<size_t>(index);
+    };
+    for (const auto &cue : soundData.mouthCues) {
+        if (!std::isfinite(cue.start) || !std::isfinite(cue.end))
+            continue;
+        const auto startFrame = frame(cue.start);
+        const auto endFrame = frame(cue.end);
 
         // Fill the range with the phoneme's servo value
         if (endFrame > startFrame) {
