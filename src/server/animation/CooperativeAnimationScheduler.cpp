@@ -245,14 +245,16 @@ struct AsyncAudioLoadContext {
 // in the storage facade (issue #11) so every reader of stored sound paths
 // uses the same logic.
 
-Result<std::shared_ptr<PlaybackSession>>
-CooperativeAnimationScheduler::scheduleAnimation(framenum_t startingFrame, const Animation &animation,
-                                                 universe_t universe, creatures::runtime::ActivityReason reason,
-                                                 bool cancelEntireUniverse, const std::string &chainId,
-                                                 std::optional<uint64_t> expectedPlaylistGeneration) {
-    // Create observability span
-    auto scheduleSpan =
-        observability ? observability->createOperationSpan("CooperativeAnimationScheduler.scheduleAnimation") : nullptr;
+Result<std::shared_ptr<PlaybackSession>> CooperativeAnimationScheduler::scheduleAnimation(
+    framenum_t startingFrame, const Animation &animation, universe_t universe,
+    creatures::runtime::ActivityReason reason, bool cancelEntireUniverse, const std::string &chainId,
+    std::optional<uint64_t> expectedPlaylistGeneration, const std::shared_ptr<OperationSpan> &idleParent) {
+    constexpr auto operation = "CooperativeAnimationScheduler.scheduleAnimation";
+    std::shared_ptr<OperationSpan> scheduleSpan;
+    if (observability) {
+        scheduleSpan = idleParent ? observability->createChildOperationSpan(operation, idleParent)
+                                  : observability->createOperationSpan(operation);
+    }
     if (scheduleSpan) {
         scheduleSpan->setAttribute("animation.id", animation.id);
         scheduleSpan->setAttribute("animation.title", animation.metadata.title);
@@ -546,9 +548,10 @@ Result<void> CooperativeAnimationScheduler::scheduleWithAsyncAudioLoad(
     auto capturedObservability = observability;
     auto capturedRtpServer = rtpServer;
 
-    // The schedule span ends when scheduleAnimation returns, so the worker gets its own
-    // root span carrying trigger.trace_id/span_id attributes for Honeycomb linkage —
-    // same pattern as the fixture AutoStopEvent.
+    // Preserve the independent async trace for ordinary playback. Idle work
+    // inherits the decision from the session that lives through the load.
+    const auto idleParent =
+        session->getActivityReason() == runtime::ActivityReason::Idle ? session->getSpan() : nullptr;
     const std::string triggerTraceId = scheduleSpan ? scheduleSpan->getTraceIdHex() : std::string{};
     const std::string triggerSpanId = scheduleSpan ? scheduleSpan->getSpanIdHex() : std::string{};
     const auto queuedAt = std::chrono::steady_clock::now();
@@ -559,13 +562,13 @@ Result<void> CooperativeAnimationScheduler::scheduleWithAsyncAudioLoad(
     job.id = session->getSessionId();
     job.isCancelled = [session]() { return session->isCancelled(); };
     job.onCancelled = [capturedObservability, sessionId = session->getSessionId(),
-                       animationId = session->getAnimation().id, universe, triggerTraceId, triggerSpanId,
-                       queuedAt](rtp::AudioLoadExecutor::CancellationReason reason) {
+                       animationId = session->getAnimation().id, universe, triggerTraceId, triggerSpanId, queuedAt,
+                       idleParent](rtp::AudioLoadExecutor::CancellationReason reason) {
         if (!capturedObservability) {
             return;
         }
-        auto cancellationSpan =
-            capturedObservability->createOperationSpan("CooperativeAnimationScheduler.asyncAudioLoad.cancelled");
+        auto cancellationSpan = capturedObservability->createOperationSpan(
+            "CooperativeAnimationScheduler.asyncAudioLoad.cancelled", SpanParent{idleParent});
         if (!cancellationSpan) {
             return;
         }
@@ -588,12 +591,12 @@ Result<void> CooperativeAnimationScheduler::scheduleWithAsyncAudioLoad(
         cancellationSpan->setSuccess();
     };
     job.run = [session, universe, capturedEventLoop, capturedConfig, capturedObservability, capturedRtpServer,
-               triggerTraceId, triggerSpanId, queuedAt, loadContext, weakExecutor]() {
+               triggerTraceId, triggerSpanId, queuedAt, loadContext, weakExecutor, idleParent]() {
         loadContext->stage = "span_setup";
-        loadContext->span =
-            capturedObservability
-                ? capturedObservability->createOperationSpan("CooperativeAnimationScheduler.asyncAudioLoad")
-                : nullptr;
+        loadContext->span = capturedObservability
+                                ? capturedObservability->createOperationSpan(
+                                      "CooperativeAnimationScheduler.asyncAudioLoad", SpanParent{idleParent})
+                                : nullptr;
         auto loadSpan = loadContext->span;
         if (loadSpan) {
             loadSpan->setAttribute("session.id", session->getSessionId());
@@ -919,7 +922,9 @@ void CooperativeAnimationScheduler::setupLifecycleCallbacks(std::shared_ptr<Play
             if (audioTransport) {
                 auto startResult = audioTransport->start(session);
                 if (!startResult.isSuccess()) {
-                    warn("Failed to start audio transport: {}", startResult.getError()->getMessage());
+                    const auto failure = startResult.getError().value();
+                    recordSpanError(session->getSpan(), failure.getMessage(), "AudioStartFailed", failure.getCode());
+                    warn("Failed to start audio transport: {}", failure.getMessage());
                 }
             }
         }

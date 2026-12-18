@@ -64,7 +64,8 @@ class CooperativeAnimationScheduler {
     scheduleAnimation(framenum_t startingFrame, const Animation &animation, universe_t universe,
                       creatures::runtime::ActivityReason reason = creatures::runtime::ActivityReason::Play,
                       bool cancelEntireUniverse = false, const std::string &chainId = {},
-                      std::optional<uint64_t> expectedPlaylistGeneration = std::nullopt);
+                      std::optional<uint64_t> expectedPlaylistGeneration = std::nullopt,
+                      const std::shared_ptr<OperationSpan> &idleParent = nullptr);
 
   private:
     // No instances needed - all static methods

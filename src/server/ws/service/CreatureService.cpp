@@ -850,23 +850,41 @@ bool CreatureService::startIdleIfNeeded(const creatureId_t &creatureId, std::sha
         if (animationId.empty()) {
             continue;
         }
-        auto animationResult = creatures::db->getAnimation(animationId, parentSpan);
-        if (!animationResult.isSuccess() || !animationResult.getValue().has_value()) {
+        // Each idle starts a new trace before the DB read. The preceding session
+        // may itself be a dropped idle, so never inherit its sampling decision.
+        auto idleSpan = observability ? observability->createSampledTrace("CreatureService.startIdle", 10) : nullptr;
+        if (idleSpan) {
+            idleSpan->setAttribute("creature.id", creatureId);
+            idleSpan->setAttribute("animation.id", animationId);
+            idleSpan->setAttribute("activity.reason", "idle");
+            if (idleSpan->getSpan() && parentSpan && parentSpan->getSpan()) {
+                idleSpan->setAttribute("trigger.trace_id", parentSpan->getTraceIdHex());
+                idleSpan->setAttribute("trigger.span_id", parentSpan->getSpanIdHex());
+            }
+        }
+        auto animationResult = creatures::db->getAnimation(animationId, idleSpan);
+        if (!animationResult.isSuccess()) {
+            const auto failure = animationResult.getError().value();
+            recordSpanError(idleSpan, failure.getMessage(), "IdleAnimationLookup", failure.getCode());
             warn("CreatureService: idle animation {} not found for creature {}", animationId, creatureId);
             continue;
         }
 
         auto animation = animationResult.getValue().value();
         if (!animationTargetsSingleCreature(animation, creatureId)) {
+            recordSpanError(idleSpan, "Idle animation must target a single creature", "InvalidData",
+                            ServerError::InvalidData);
             warn("CreatureService: idle animation {} targets multiple creatures; skipping for {}", animationId,
                  creatureId);
             continue;
         }
 
         framenum_t startFrame = creatures::eventLoop->getNextFrameNumber() + ANIMATION_DELAY_FRAMES;
-        auto scheduleResult =
-            scheduleAnimation(startFrame, animation, universe, creatures::runtime::ActivityReason::Idle);
+        auto scheduleResult = scheduleAnimation(startFrame, animation, universe,
+                                                creatures::runtime::ActivityReason::Idle, std::nullopt, idleSpan);
         if (!scheduleResult.isSuccess()) {
+            const auto failure = scheduleResult.getError().value();
+            recordSpanError(idleSpan, failure.getMessage(), "IdleSchedule", failure.getCode());
             warn("CreatureService: failed to schedule idle animation {} for {}: {}", animationId, creatureId,
                  scheduleResult.getError()->getMessage());
             return false;

@@ -26,7 +26,8 @@ Result<framenum_t> DMXEvent::executeImpl() { return Result<framenum_t>{0}; }
 
 Result<framenum_t> scheduleAnimation(framenum_t /*startingFrame*/, const Animation & /*animation*/,
                                      universe_t /*universe*/, creatures::runtime::ActivityReason /*reason*/,
-                                     std::optional<uint64_t> /*expectedPlaylistGeneration*/) {
+                                     std::optional<uint64_t> /*expectedPlaylistGeneration*/,
+                                     const std::shared_ptr<OperationSpan> & /*idleParent*/) {
     return Result<framenum_t>{0};
 }
 
@@ -41,11 +42,10 @@ Result<framenum_t> PlaybackRunnerEvent::executeImpl() { return Result<framenum_t
 // register it, exactly like scheduleAnimation does before any audio work. No
 // audio load, no runner, no broadcasts — just enough for SessionManager's
 // interrupt() paths to be unit-testable (issue #100).
-Result<std::shared_ptr<PlaybackSession>>
-CooperativeAnimationScheduler::scheduleAnimation(framenum_t startingFrame, const Animation &animation,
-                                                 universe_t universe, creatures::runtime::ActivityReason reason,
-                                                 bool cancelEntireUniverse, const std::string &chainId,
-                                                 std::optional<uint64_t> expectedPlaylistGeneration) {
+Result<std::shared_ptr<PlaybackSession>> CooperativeAnimationScheduler::scheduleAnimation(
+    framenum_t startingFrame, const Animation &animation, universe_t universe,
+    creatures::runtime::ActivityReason reason, bool cancelEntireUniverse, const std::string &chainId,
+    std::optional<uint64_t> expectedPlaylistGeneration, const std::shared_ptr<OperationSpan> & /*idleParent*/) {
     auto session = std::make_shared<PlaybackSession>(animation, universe, startingFrame, nullptr);
     session->setActivityReason(reason);
     session->setChainId(chainId);

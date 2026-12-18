@@ -46,7 +46,8 @@ extern std::shared_ptr<ObservabilityManager> observability;
  */
 Result<framenum_t> scheduleAnimation(framenum_t startingFrame, const creatures::Animation &animation,
                                      universe_t universe, creatures::runtime::ActivityReason reason,
-                                     std::optional<uint64_t> expectedPlaylistGeneration) {
+                                     std::optional<uint64_t> expectedPlaylistGeneration,
+                                     const std::shared_ptr<OperationSpan> &idleParent) {
 
     if (animation.metadata.milliseconds_per_frame == 0 || animation.metadata.number_of_frames == 0) {
         std::string errorMessage =
@@ -68,8 +69,8 @@ Result<framenum_t> scheduleAnimation(framenum_t startingFrame, const creatures::
         return Result<framenum_t>{ServerError(ServerError::InternalError, errorMessage)};
     }
 
-    auto sessionResult = CooperativeAnimationScheduler::scheduleAnimation(startingFrame, animation, universe, reason,
-                                                                          false, {}, expectedPlaylistGeneration);
+    auto sessionResult = CooperativeAnimationScheduler::scheduleAnimation(
+        startingFrame, animation, universe, reason, false, {}, expectedPlaylistGeneration, idleParent);
     if (!sessionResult.isSuccess()) {
         return Result<framenum_t>{sessionResult.getError().value()};
     }

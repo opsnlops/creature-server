@@ -65,7 +65,11 @@ Child span names follow the pattern `<methodName>.<sub-step>`. Conventional sub-
 - `<methodName>.mongoQuery` — the Mongo network call (`find_one`, `find`, `update_one`, `delete_one`, `insert_one`)
 - `<methodName>.bson-to-json` / `<methodName>.json::parse` — converting the BSON reply back
 
-Not every method needs every sub-step. The non-negotiable one is **wrap the Mongo call**.
+Use a Mongo child span by default. The high-volume animation reads are an exception (#295).
+
+- Each call to `Database.getAnimation` or `Database.getAnimationJson` uses one span. `database.query_ms` measures Mongo time, `animation.bson_to_json_ms` measures conversion and `animation.from_json_ms` measures validation when the caller requests a typed animation. Read failures carry the error on that span.
+- `listAnimations.mongoQuery` records `animations.count` and `animations.failed`. Only invalid documents create `listAnimations.create-metadata` children.
+- Idle playback starts a fresh `CreatureService.startIdle` trace before the animation lookup. One in ten attempts is selected randomly. Retained operations carry `SampleRate=10`, with the existing per-frame runner sampling applied separately. Failures export at weight one even for skipped attempts. Use Honeycomb Usage Mode to measure actual ingestion. Ad-hoc and playlist plays keep their usual tracing.
 
 ---
 
@@ -269,7 +273,7 @@ Use this when reviewing a new or modified DB method:
 - [ ] Root span named `Database.<methodName>`
 - [ ] Root span has all 4 `database.*` attributes
 - [ ] Root span has `<resource>.id` (or equivalent) when in scope
-- [ ] Mongo call wrapped in `<methodName>.mongoQuery` child span
+- [ ] Mongo call timed with a child span or the single-span animation lookup described above
 - [ ] `setSuccess()` on root span on success
 - [ ] Read methods set `db.response_size_bytes` on success
 - [ ] List methods set `<resources>.count` on success

@@ -106,6 +106,9 @@ void RtpAudioTransport::stop() {
     if (rtpServer_ && outputState.lease.valid() && !finalFrameQueued_) {
         rtpServer_->releaseOutput(outputState.lease);
     }
+    // The session owns this transport. Drop the reverse reference at teardown
+    // so the session can end and export its span, including any RTP failure.
+    session_.reset();
     debug("RtpAudioTransport stopped at frame {}/{}", currentFrameIndex_, totalFrames_);
 }
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 
 #include "spdlog/spdlog.h"
 
@@ -25,11 +26,15 @@ namespace creatures {
 extern std::shared_ptr<Database> db;
 extern std::shared_ptr<ObservabilityManager> observability;
 
-// Conforms to docs/database-observability.md (issue #17). Was previously
-// over-instrumented with sub-spans like `Database.buildFilter`, `MongoDB.findOne`,
-// `BSON.toJson`, `JSON.parse`, etc. — those weren't useful in Honeycomb and
-// just added noise. Standard names + the one mongoQuery wrapper give us
-// everything we need to slice latency.
+namespace {
+using Clock = std::chrono::steady_clock;
+
+void recordElapsed(const std::shared_ptr<OperationSpan> &span, const char *key, Clock::time_point start) {
+    if (span && span->getSpan()) {
+        span->setAttribute(key, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    }
+}
+} // namespace
 
 Result<json> Database::getAnimationJson(const animationId_t &animationId,
                                         const std::shared_ptr<OperationSpan> &parentSpan) {
@@ -37,6 +42,17 @@ Result<json> Database::getAnimationJson(const animationId_t &animationId,
         warn("no parent span provided for Database.getAnimationJson, creating a root span");
     }
     auto dbSpan = creatures::observability->createChildOperationSpan("Database.getAnimationJson", parentSpan);
+    auto result = loadAnimationJson(animationId, dbSpan);
+    if (result.isSuccess() && dbSpan) {
+        dbSpan->setSuccess();
+    }
+    return result;
+}
+
+// Both public entry points own a single span. Keep the lease local to the read
+// so validation never holds a Mongo connection.
+Result<json> Database::loadAnimationJson(const animationId_t &animationId,
+                                         const std::shared_ptr<OperationSpan> &dbSpan) {
 
     if (dbSpan) {
         dbSpan->setAttribute("database.collection", ANIMATIONS_COLLECTION);
@@ -67,17 +83,14 @@ Result<json> Database::getAnimationJson(const animationId_t &animationId,
     auto collectionLease = collectionResult.getValue().value();
     auto &collection = collectionLease->collection();
 
-    std::shared_ptr<OperationSpan> mongoSpan;
     try {
-        mongoSpan = creatures::observability->createChildOperationSpan("getAnimationJson.mongoQuery", dbSpan);
-
         bsoncxx::builder::stream::document filter_builder;
         filter_builder << "id" << animationId;
         mongocxx::options::find readOptions;
         mongo::applyOperationDeadline(readOptions);
+        auto queryStart = Clock::now();
         auto maybe_result = collection.find_one(filter_builder.view(), readOptions);
-        if (mongoSpan)
-            mongoSpan->setSuccess();
+        recordElapsed(dbSpan, "database.query_ms", queryStart);
 
         if (!maybe_result) {
             std::string errorMessage = fmt::format("no animation id '{}' found", animationId);
@@ -86,18 +99,17 @@ Result<json> Database::getAnimationJson(const animationId_t &animationId,
             return Result<json>{ServerError(ServerError::NotFound, errorMessage)};
         }
 
-        auto convertSpan = creatures::observability->createChildOperationSpan("getAnimationJson.bson-to-json", dbSpan);
-        auto jsonResult =
-            JsonParser::bsonToJson(maybe_result->view(), fmt::format("animation {}", animationId), convertSpan);
+        auto convertStart = Clock::now();
+        auto jsonResult = JsonParser::bsonToJson(maybe_result->view(), fmt::format("animation {}", animationId));
+        recordElapsed(dbSpan, "animation.bson_to_json_ms", convertStart);
         if (!jsonResult.isSuccess()) {
             auto err = jsonResult.getError().value();
             warn("Failed to convert BSON to JSON for animation {}: {}", animationId, err.getMessage());
             recordSpanError(dbSpan, err.getMessage(), "JsonParsingException", err.getCode());
             return jsonResult;
         }
-        nlohmann::json j = jsonResult.getValue().value();
-
-        if (dbSpan) {
+        if (dbSpan && dbSpan->getSpan()) {
+            const auto j = jsonResult.getValue().value();
             dbSpan->setAttribute("db.response_size_bytes", static_cast<int64_t>(j.dump().length()));
             // Useful filterable attributes — what would an oncall query on?
             if (j.contains("metadata") && j["metadata"].contains("title") && j["metadata"]["title"].is_string()) {
@@ -106,17 +118,12 @@ Result<json> Database::getAnimationJson(const animationId_t &animationId,
             if (j.contains("tracks") && j["tracks"].is_array()) {
                 dbSpan->setAttribute("animation.tracks_count", static_cast<int64_t>(j["tracks"].size()));
             }
-            dbSpan->setSuccess();
         }
-        return Result<json>{j};
+        return jsonResult;
 
     } catch (const mongocxx::exception &e) {
         std::string errorMessage = fmt::format("MongoDB error while loading animation {}: {}", animationId, e.what());
         critical(errorMessage);
-        if (mongoSpan) {
-            mongoSpan->recordException(e);
-            mongoSpan->setError(errorMessage);
-        }
         if (dbSpan)
             dbSpan->recordException(e);
         recordSpanError(dbSpan, errorMessage, "MongoDBException", ServerError::DatabaseError);
@@ -143,65 +150,28 @@ Result<creatures::Animation> Database::getAnimation(const animationId_t &animati
         warn("no parent span provided for Database.getAnimation, creating a root span");
     }
     auto dbSpan = creatures::observability->createChildOperationSpan("Database.getAnimation", parentSpan);
-    if (dbSpan) {
-        dbSpan->setAttribute("database.collection", ANIMATIONS_COLLECTION);
-        dbSpan->setAttribute("database.operation", "find_one");
-        dbSpan->setAttribute("database.system", "mongodb");
-        dbSpan->setAttribute("database.name", DB_NAME);
-        dbSpan->setAttribute("animation.id", animationId);
-    }
-
-    if (animationId.empty()) {
-        std::string errorMessage = "unable to get an animation because the id was empty";
-        warn(errorMessage);
-        recordSpanError(dbSpan, errorMessage, "InvalidData", ServerError::InvalidData);
-        return Result<creatures::Animation>{ServerError(ServerError::InvalidData, errorMessage)};
-    }
-
-    auto jsonSpan = creatures::observability->createChildOperationSpan("getAnimation.getAnimationJson", dbSpan);
-    auto animationJson = getAnimationJson(animationId, jsonSpan);
+    auto animationJson = loadAnimationJson(animationId, dbSpan);
     if (!animationJson.isSuccess()) {
-        auto err = animationJson.getError().value();
-        std::string errorMessage = fmt::format("unable to get an animation by ID: {}", err.getMessage());
-        warn(errorMessage);
-        std::string etype = "InternalError";
-        if (err.getCode() == ServerError::NotFound)
-            etype = "NotFound";
-        else if (err.getCode() == ServerError::InvalidData)
-            etype = "InvalidData";
-        else if (err.getCode() == ServerError::DatabaseError)
-            etype = "DatabaseError";
-        if (jsonSpan) {
-            jsonSpan->setError(errorMessage);
-            jsonSpan->setAttribute("error.code", static_cast<int64_t>(err.getCode()));
-        }
-        recordSpanError(dbSpan, errorMessage, etype, err.getCode());
-        return Result<creatures::Animation>{err};
+        return Result<creatures::Animation>{animationJson.getError().value()};
     }
-    if (jsonSpan)
-        jsonSpan->setSuccess();
 
-    auto fetchSpan = creatures::observability->createChildOperationSpan("getAnimation.animationFromJson", dbSpan);
-    if (fetchSpan) {
-        fetchSpan->setAttribute("validation.phase", "contract");
-        fetchSpan->setAttribute("animation.json_source", "persistence");
+    if (dbSpan) {
+        dbSpan->setAttribute("validation.phase", "contract");
+        dbSpan->setAttribute("animation.json_source", "persistence");
     }
+    auto parseStart = Clock::now();
     auto result = creatures::animationFromJson(animationJson.getValue().value(), AnimationJsonSource::Persistence);
+    recordElapsed(dbSpan, "animation.from_json_ms", parseStart);
     if (!result.isSuccess()) {
         auto err = result.getError().value();
         std::string errorMessage = fmt::format("unable to get an animation by ID: {}", err.getMessage());
         warn(errorMessage);
-        recordSpanError(fetchSpan, errorMessage, "InvalidData", err.getCode());
         recordSpanError(dbSpan, errorMessage, "InvalidData", err.getCode());
         return Result<creatures::Animation>{err};
     }
-    if (fetchSpan)
-        fetchSpan->setSuccess();
 
     auto animation = result.getValue().value();
     if (dbSpan) {
-        dbSpan->setAttribute("animation.title", animation.metadata.title);
-        dbSpan->setAttribute("animation.tracks_count", static_cast<int64_t>(animation.tracks.size()));
         dbSpan->setAttribute("animation.number_of_frames", static_cast<int64_t>(animation.metadata.number_of_frames));
         dbSpan->setAttribute("animation.duration_ms", static_cast<int64_t>(animation.metadata.number_of_frames *
                                                                            animation.metadata.milliseconds_per_frame));

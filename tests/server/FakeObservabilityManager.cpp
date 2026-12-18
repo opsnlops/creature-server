@@ -51,6 +51,10 @@ std::shared_ptr<SamplingSpan> ObservabilityManager::createSamplingSpan(const std
     return nullptr;
 }
 
+std::shared_ptr<OperationSpan> ObservabilityManager::createSampledTrace(const std::string &, uint32_t) {
+    return nullptr;
+}
+
 void ObservabilityManager::exportMetrics(const std::shared_ptr<class SystemCounters> &) {}
 
 void ObservabilityManager::exportSensorMetrics(const std::shared_ptr<class SensorDataCache> &) {}
