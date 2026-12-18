@@ -31,6 +31,7 @@ PlaybackSession::PlaybackSession(const Animation &animation, universe_t universe
         }
 
         if (sessionSpan_) {
+            sessionSpan_->setAttribute("session.id", sessionId_);
             sessionSpan_->setAttribute("session.animation_id", animation_.id);
             sessionSpan_->setAttribute("session.animation_title", animation_.metadata.title);
             sessionSpan_->setAttribute("session.universe", static_cast<int64_t>(universe_));
@@ -120,6 +121,9 @@ PlaybackSession::~PlaybackSession() {
     // Mark observability span as complete
     if (sessionSpan_) {
         if (cancelled_.load()) {
+            // cancel() may run on another thread during RTP dispatch. Only
+            // write buffered span attributes once that writer has finished.
+            sessionSpan_->setAttribute("session.cancelled", true);
             sessionSpan_->setAttribute("session.completion_reason", "cancelled");
         } else {
             sessionSpan_->setAttribute("session.completion_reason", "natural");
@@ -136,9 +140,6 @@ void PlaybackSession::cancel() {
     if (!wasAlreadyCancelled) {
         info("Cancelled PlaybackSession for animation '{}' on universe {}", animation_.metadata.title, universe_);
 
-        if (sessionSpan_) {
-            sessionSpan_->setAttribute("session.cancelled", true);
-        }
     } else {
         debug("PlaybackSession for animation '{}' was already cancelled", animation_.metadata.title);
     }

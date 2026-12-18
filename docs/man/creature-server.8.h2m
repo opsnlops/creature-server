@@ -145,6 +145,15 @@ go, and where
 .B LOG_LEVEL
 can be set for a quick change without editing the configuration file. Mode
 0600, owned by root.
+.PP
+Metrics export every five minutes by default. Set
+.B OTEL_METRIC_EXPORT_INTERVAL
+in the environment file to override the interval. Use an explicit unit such as
+.B 60s
+or
+.B 60000ms
+for one minute. The bundled C++ SDK treats bare numbers as seconds.
+This setting leaves the event loop and WebSocket updates unchanged.
 .TP
 .I /usr/lib/systemd/system/creature-server.service
 The mainstage service unit. See

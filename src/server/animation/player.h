@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <optional>
 
 #include "server/namespace-stuffs.h"
@@ -8,6 +9,8 @@
 #include "util/helpers.h"
 
 namespace creatures {
+
+class OperationSpan;
 
 /**
  * Schedules an animation to be played on a given universe
@@ -26,6 +29,7 @@ namespace creatures {
 Result<framenum_t>
 scheduleAnimation(framenum_t startingFrame, const creatures::Animation &animation, universe_t universe,
                   creatures::runtime::ActivityReason reason = creatures::runtime::ActivityReason::Play,
-                  std::optional<uint64_t> expectedPlaylistGeneration = std::nullopt);
+                  std::optional<uint64_t> expectedPlaylistGeneration = std::nullopt,
+                  const std::shared_ptr<OperationSpan> &idleParent = nullptr);
 
 } // namespace creatures

@@ -1,4 +1,6 @@
+#include <cstdlib>
 #include <functional>
+#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -9,6 +11,7 @@
 
 #include "server/config/Configuration.h"
 #include "server/eventloop/eventloop.h"
+#include "util/MetricReaderOptions.h"
 #include "util/ObservabilityManager.h"
 
 namespace creatures {
@@ -39,6 +42,13 @@ class EventLoopTracingTest : public ::testing::Test {
         config.reset();
     }
 
+    // Exercise both outcomes without relying on a random draw in a unit test.
+    std::shared_ptr<OperationSpan> idleTrace(bool keep) {
+        auto root = observability->createSamplingSpan("CreatureService.startIdle", keep ? 1.0 : 0.0);
+        root->inheritSampling(10);
+        return root;
+    }
+
     class Scheduled : public Event {
       public:
         using Work = std::function<Result<framenum_t>()>;
@@ -52,6 +62,118 @@ class EventLoopTracingTest : public ::testing::Test {
     std::shared_ptr<opentelemetry::exporter::memory::InMemorySpanData> data;
     std::unique_ptr<opentelemetry::sdk::trace::TracerProvider> provider;
 };
+
+TEST_F(EventLoopTracingTest, DroppedIdleSuppressesDescendantsIncludingRunnerButNotNextPlayback) {
+    {
+        auto root = idleTrace(false);
+        auto lookup = observability->createChildOperationSpan("Database.getAnimation", root);
+        auto schedule = observability->createChildOperationSpan("schedule", root);
+        auto session = observability->createChildOperationSpan("PlaybackSession", schedule);
+        auto runner = observability->createSamplingSpan("playback_runner.execute", session, 1.0);
+        ASSERT_NE(runner, nullptr);
+        EXPECT_EQ(runner->getSpan(), nullptr);
+        auto activity = observability->createChildOperationSpan("activity", SpanParent{session});
+        auto binding = observability->createChildOperationSpan("fixture", activity);
+        ASSERT_NE(binding, nullptr);
+        EXPECT_EQ(binding->getSpan(), nullptr);
+    }
+    EXPECT_TRUE(data->GetSpans().empty());
+    {
+        auto play = observability->createOperationSpan("ad_hoc");
+        auto session = observability->createChildOperationSpan("PlaybackSession", play);
+    }
+    auto spans = data->GetSpans();
+    ASSERT_EQ(spans.size(), 2u);
+    for (const auto &span : spans) {
+        EXPECT_FALSE(span->GetAttributes().contains("SampleRate"));
+    }
+}
+
+TEST_F(EventLoopTracingTest, KeptIdleWeightsAllChildrenAndKeepsOneTrace) {
+    {
+        auto root = idleTrace(true);
+        auto dbSpan = observability->createChildOperationSpan("Database.getAnimation", root);
+        auto session = observability->createChildOperationSpan("PlaybackSession", root);
+        auto runner = observability->createSamplingSpan("playback_runner.execute", session, 1.0);
+    }
+    auto spans = data->GetSpans();
+    ASSERT_EQ(spans.size(), 4u);
+    for (const auto &span : spans) {
+        EXPECT_EQ(span->GetTraceId(), spans.front()->GetTraceId());
+        EXPECT_EQ(opentelemetry::nostd::get<int64_t>(span->GetAttributes().at("SampleRate")), 10);
+    }
+}
+
+TEST_F(EventLoopTracingTest, IdleFailuresAlwaysExportOnceWithOriginalAttributesAndUnitWeight) {
+    for (bool keep : {false, true}) {
+        auto root = idleTrace(keep);
+        {
+            auto lookup = observability->createChildOperationSpan("Database.getAnimation", root);
+            lookup->setAttribute("animation.id", "broken");
+            lookup->setAttribute("attempt", 2);
+            recordSpanError(lookup, "missing", "NotFound", ServerError::NotFound);
+            lookup->setSuccess();
+            if (!keep) {
+                auto grandchild = observability->createChildOperationSpan("after_error", lookup);
+                EXPECT_EQ(grandchild->getSpan(), nullptr);
+            }
+            std::shared_ptr<OperationSpan> runner =
+                observability->createSamplingSpan("playback_runner.execute", root, 0.0);
+            runner->setAttribute("session.id", "session-1");
+            runner->recordException(std::runtime_error("playback failure"));
+        }
+        auto spans = data->GetSpans();
+        ASSERT_EQ(spans.size(), 2u);
+        for (const auto &span : spans) {
+            EXPECT_EQ(span->GetStatus(), opentelemetry::trace::StatusCode::kError);
+            const auto &attrs = span->GetAttributes();
+            EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attrs.at("SampleRate")), 1);
+            if (span->GetName() == "Database.getAnimation") {
+                EXPECT_EQ(opentelemetry::nostd::get<std::string>(attrs.at("animation.id")), "broken");
+                EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attrs.at("attempt")), 2);
+                EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attrs.at("error.code")), ServerError::NotFound);
+            } else {
+                EXPECT_EQ(span->GetName(), "playback_runner.execute");
+                EXPECT_EQ(opentelemetry::nostd::get<std::string>(attrs.at("session.id")), "session-1");
+                EXPECT_EQ(span->GetEvents().size(), 1u);
+                if (keep) {
+                    EXPECT_EQ(span->GetParentSpanId(), root->getSpan()->GetContext().span_id());
+                }
+            }
+        }
+        root.reset();
+        EXPECT_EQ(data->GetSpans().size(), keep ? 1u : 0u);
+    }
+}
+
+TEST(MetricReaderTest, DefaultAndExplicitIntervals) {
+    using namespace std::chrono_literals;
+    constexpr auto key = "OTEL_METRIC_EXPORT_INTERVAL";
+    const char *existing = std::getenv(key);
+    std::optional<std::string> saved;
+    if (existing) {
+        saved = existing;
+    }
+    unsetenv(key);
+    EXPECT_EQ(metricReaderOptions().export_interval_millis, 5min);
+    setenv(key, "60s", 1);
+    EXPECT_EQ(metricReaderOptions().export_interval_millis, 60s);
+    setenv(key, "120000ms", 1);
+    EXPECT_EQ(metricReaderOptions().export_interval_millis, 2min);
+    setenv(key, "10s", 1);
+    auto options = metricReaderOptions();
+    EXPECT_EQ(options.export_interval_millis, 10s);
+    EXPECT_LT(options.export_timeout_millis, options.export_interval_millis);
+    setenv(key, "1ms", 1);
+    EXPECT_EQ(metricReaderOptions().export_interval_millis, 5min);
+    setenv(key, "", 1);
+    EXPECT_EQ(metricReaderOptions().export_interval_millis, 5min);
+    if (saved) {
+        setenv(key, saved->c_str(), 1);
+    } else {
+        unsetenv(key);
+    }
+}
 
 TEST_F(EventLoopTracingTest, ZeroSamplingKeepsReturnedErrorsAndExceptionsOnly) {
     EventLoop loop;

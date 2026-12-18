@@ -111,7 +111,8 @@ void notifyCancelledSession(const std::shared_ptr<PlaybackSession> &session) {
     }
     creatures::ws::CreatureService::setActivityState(
         session->getCreatureIds(), session->getAnimation().id, creatures::runtime::ActivityReason::Cancelled,
-        creatures::runtime::ActivityState::Stopped, session->getSessionId(), nullptr, session->getActivityGeneration());
+        creatures::runtime::ActivityState::Stopped, session->getSessionId(), session->getSpan(),
+        session->getActivityGeneration());
     scheduleImmediateTeardown(session);
 }
 

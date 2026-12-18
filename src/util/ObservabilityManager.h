@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <variant>
@@ -133,6 +134,10 @@ class ObservabilityManager {
     std::shared_ptr<SamplingSpan> createSamplingSpan(const std::string &operationName,
                                                      std::shared_ptr<OperationSpan> parentSpan,
                                                      double samplingRate = 0.0005);
+
+    // Select one whole trace in N. Children inherit the decision even across
+    // threads, while individual errors always export at their actual count.
+    std::shared_ptr<OperationSpan> createSampledTrace(const std::string &operationName, uint32_t oneIn);
 
     /**
      * Export all metrics from the SystemCounters to OTel
@@ -324,7 +329,7 @@ class RequestSpan {
 class OperationSpan {
   public:
     explicit OperationSpan(opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> span);
-    ~OperationSpan();
+    virtual ~OperationSpan();
 
     // No copy, move only
     OperationSpan(const OperationSpan &) = delete;
@@ -350,20 +355,20 @@ class OperationSpan {
     /**
      * Mark the operation as failed with an error message
      */
-    void setError(const std::string &errorMessage);
+    virtual void setError(const std::string &errorMessage);
 
     /**
      * Add attributes
      */
-    void setAttribute(const std::string &key, const std::string &value);
-    void setAttribute(const std::string &key, int64_t value);
-    void setAttribute(const std::string &key, double value);
+    virtual void setAttribute(const std::string &key, const std::string &value);
+    virtual void setAttribute(const std::string &key, int64_t value);
+    virtual void setAttribute(const std::string &key, double value);
     void setAttribute(const std::string &key, int value);
     void setAttribute(const std::string &key, uint8_t value);
     void setAttribute(const std::string &key, uint16_t value);
     void setAttribute(const std::string &key, uint32_t value);
-    void setAttribute(const std::string &key, bool value);
-    void setAttribute(const std::string &key, framenum_t value);
+    virtual void setAttribute(const std::string &key, bool value);
+    virtual void setAttribute(const std::string &key, framenum_t value);
     // const char* overload — see comment on RequestSpan::setAttribute above. Without
     // this, string literals fall through to the bool overload and record `true`.
     void setAttribute(const std::string &key, const char *value) { setAttribute(key, std::string(value ? value : "")); }
@@ -371,7 +376,7 @@ class OperationSpan {
     /**
      * Record an exception
      */
-    void recordException(const std::exception &ex);
+    virtual void recordException(const std::exception &ex);
 
     /**
      * Get the span context for parent-child relationships
@@ -402,6 +407,12 @@ class OperationSpan {
     opentelemetry::context::Context context_;
     bool statusSet_;
     bool ended_ = false;
+
+    // Independent of span_: promoting a failure cannot turn on later siblings.
+    int64_t traceWeight_ = 1;
+    bool traceSelected_ = true;
+    bool forcedExport_ = false;
+    friend class ObservabilityManager;
 };
 
 /**
@@ -476,7 +487,7 @@ class SamplingSpan : public OperationSpan {
     SamplingSpan(opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> span, double samplingRate,
                  bool shouldExport, opentelemetry::nostd::shared_ptr<opentelemetry::trace::Tracer> tracer = {},
                  std::string operationName = "sampling");
-    ~SamplingSpan();
+    ~SamplingSpan() override;
 
     // No copy, move only
     SamplingSpan(const SamplingSpan &) = delete;
@@ -492,7 +503,7 @@ class SamplingSpan : public OperationSpan {
     /**
      * Mark the operation as failed (always exports)
      */
-    void setError(const std::string &errorMessage);
+    void setError(const std::string &errorMessage) override;
 
     /**
      * Force this span to be exported regardless of sampling
@@ -502,25 +513,27 @@ class SamplingSpan : public OperationSpan {
     /**
      * Add attributes to the span
      */
-    void setAttribute(const std::string &key, const std::string &value);
-    void setAttribute(const std::string &key, int64_t value);
-    void setAttribute(const std::string &key, double value);
-    void setAttribute(const std::string &key, bool value);
-    void setAttribute(const std::string &key, framenum_t value);
-    // const char* overload — see comment on RequestSpan::setAttribute above.
-    void setAttribute(const std::string &key, const char *value) { setAttribute(key, std::string(value ? value : "")); }
+    using OperationSpan::setAttribute;
+    void setAttribute(const std::string &key, const std::string &value) override;
+    void setAttribute(const std::string &key, int64_t value) override;
+    void setAttribute(const std::string &key, double value) override;
+    void setAttribute(const std::string &key, bool value) override;
+    void setAttribute(const std::string &key, framenum_t value) override;
 
     /**
      * Record an exception (always exports)
      */
-    void recordException(const std::exception &ex);
+    void recordException(const std::exception &ex) override;
 
   private:
     using BufferedAttribute = std::variant<std::string, int64_t, double, bool>;
 
+    friend class EventLoopTracingTest;
+    void inheritSampling(int64_t weight);
     void reifySpan(const char *reason);
     void replayBufferedAttributes();
 
+    std::optional<opentelemetry::trace::StartSpanOptions> deferredStart_;
     double samplingRate_;
     bool shouldExport_;
     opentelemetry::nostd::shared_ptr<opentelemetry::trace::Tracer> tracer_;

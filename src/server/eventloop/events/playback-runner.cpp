@@ -346,7 +346,7 @@ Result<framenum_t> PlaybackRunnerEvent::emitDmxFrames(std::shared_ptr<SamplingSp
             std::shared_ptr<DmxFixture> fixture = fixtureCache->tryGet(trackState.fixtureId);
             if (!fixture) {
                 debug("Fixture {} not in cache, fetching from database", trackState.fixtureId);
-                auto fixtureResult = db->getFixture(trackState.fixtureId, nullptr);
+                auto fixtureResult = db->getFixture(trackState.fixtureId, session_->getSpan());
                 if (!fixtureResult.isSuccess()) {
                     std::string errorMsg =
                         fmt::format("Fixture {} not found in database during playback", trackState.fixtureId);
@@ -391,7 +391,7 @@ Result<framenum_t> PlaybackRunnerEvent::emitDmxFrames(std::shared_ptr<SamplingSp
 
             if (!creature) {
                 debug("Creature {} not in cache, fetching from database", trackState.creatureId);
-                auto creatureResult = db->getCreature(trackState.creatureId, nullptr);
+                auto creatureResult = db->getCreature(trackState.creatureId, session_->getSpan());
                 if (!creatureResult.isSuccess()) {
                     std::string errorMsg =
                         fmt::format("Creature {} not found in database during playback", trackState.creatureId);

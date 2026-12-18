@@ -390,6 +390,8 @@ class Database {
     static Result<bool> checkJsonField(const nlohmann::json &jsonObj, const std::string &fieldName);
 
   private:
+    Result<json> loadAnimationJson(const animationId_t &animationId, const std::shared_ptr<OperationSpan> &dbSpan);
+
     class CollectionLease {
       public:
         CollectionLease(mongocxx::pool::entry client, const std::string &collectionName);

@@ -74,21 +74,32 @@ Database::listAnimations(creatures::SortBy sortBy, const std::shared_ptr<Operati
         mongocxx::cursor cursor = collection.find(query_doc.view(), findOptions);
 
         std::int64_t documentsFailed = 0;
-        for (auto &&doc : cursor) {
+        auto recordDocumentFailure = [&](const bsoncxx::document::view &doc, const std::string &message,
+                                         const char *type, ServerError::Code code,
+                                         const std::exception *exception = nullptr) {
+            ++documentsFailed;
             auto docSpan =
                 creatures::observability->createChildOperationSpan("listAnimations.create-metadata", mongoSpan);
             if (docSpan) {
                 docSpan->setAttribute("validation.phase", "contract");
                 docSpan->setAttribute("animation.json_source", "persistence");
+                docSpan->setAttribute("document.index", static_cast<int64_t>(animations.size()) + documentsFailed - 1);
+                if (auto id = doc["id"]; id && id.type() == bsoncxx::type::k_string) {
+                    docSpan->setAttribute("animation.id", std::string(id.get_string().value));
+                }
+                if (exception) {
+                    docSpan->recordException(*exception);
+                }
+                recordSpanError(docSpan, message, type, code);
             }
+        };
+
+        for (auto &&doc : cursor) {
             try {
-                auto jsonResult = JsonParser::bsonToJson(doc, "animation document", docSpan);
+                auto jsonResult = JsonParser::bsonToJson(doc, "animation document");
                 if (!jsonResult.isSuccess()) {
                     auto err = jsonResult.getError().value();
-                    if (docSpan) {
-                        recordSpanError(docSpan, err.getMessage(), "JsonParsingException", err.getCode());
-                    }
-                    documentsFailed++;
+                    recordDocumentFailure(doc, err.getMessage(), "JsonParsingException", err.getCode());
                     continue;
                 }
                 nlohmann::json json_doc = jsonResult.getValue().value();
@@ -96,32 +107,18 @@ Database::listAnimations(creatures::SortBy sortBy, const std::shared_ptr<Operati
                 auto metaResult = animationMetadataFromJson(json_doc["metadata"], "animation.metadata", true, true);
                 if (!metaResult.isSuccess()) {
                     auto err = metaResult.getError().value();
-                    documentsFailed++;
                     std::string errorMessage =
                         fmt::format("Unable to parse JSON to AnimationMetadata: {}", err.getMessage());
                     warn(errorMessage);
-                    if (docSpan) {
-                        recordSpanError(docSpan, errorMessage, "DataFormatException", err.getCode());
-                    }
+                    recordDocumentFailure(doc, errorMessage, "DataFormatException", err.getCode());
                     continue;
                 }
 
-                auto animationMetadata = metaResult.getValue().value();
-                animations.push_back(animationMetadata);
-
-                if (docSpan) {
-                    docSpan->setAttribute("animation.id", animationMetadata.animation_id);
-                    docSpan->setAttribute("animation.title", animationMetadata.title);
-                    docSpan->setSuccess();
-                }
+                animations.push_back(metaResult.getValue().value());
             } catch (const nlohmann::json::exception &e) {
-                documentsFailed++;
                 std::string errorMessage = fmt::format("JSON processing error for a document: {}", e.what());
                 warn(errorMessage);
-                if (docSpan) {
-                    docSpan->recordException(e);
-                    recordSpanError(docSpan, errorMessage, "JsonParsingException", ServerError::InvalidData);
-                }
+                recordDocumentFailure(doc, errorMessage, "JsonParsingException", ServerError::InvalidData, &e);
             }
         }
         if (mongoSpan) {
@@ -130,6 +127,7 @@ Database::listAnimations(creatures::SortBy sortBy, const std::shared_ptr<Operati
             mongoSpan->setSuccess();
         }
         if (dbSpan) {
+            dbSpan->setAttribute("animations.count", static_cast<int64_t>(animations.size()));
             dbSpan->setAttribute("animations.failed", documentsFailed);
         }
         if (documentsFailed > 0) {
@@ -170,7 +168,6 @@ Database::listAnimations(creatures::SortBy sortBy, const std::shared_ptr<Operati
 
     info("done loading {} animations", animations.size());
     if (dbSpan) {
-        dbSpan->setAttribute("animations.count", static_cast<int64_t>(animations.size()));
         dbSpan->setSuccess();
     }
     return Result<std::vector<creatures::AnimationMetadata>>{animations};

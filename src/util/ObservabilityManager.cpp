@@ -3,6 +3,7 @@
 //
 
 #include "ObservabilityManager.h"
+#include "MetricReaderOptions.h"
 
 // Disable shadow warnings for OpenTelemetry headers (third-party code)
 #pragma GCC diagnostic push
@@ -28,6 +29,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <random>
 
 #include "server/metrics/counters.h"
@@ -92,10 +94,8 @@ void ObservabilityManager::initialize(const std::string &serviceName, const std:
 
     auto metric_exporter = otlp::OtlpHttpMetricExporterFactory::Create(metric_exporter_options);
 
-    // Use periodic reader with manual export from event loop for optimal timing.
-    // Default options: 60s export interval (fallback), 30s timeout — matches our needs.
-    auto metric_reader = metrics_sdk::PeriodicExportingMetricReaderFactory::Create(
-        std::move(metric_exporter), metrics_sdk::PeriodicExportingMetricReaderOptions{});
+    auto metric_reader =
+        metrics_sdk::PeriodicExportingMetricReaderFactory::Create(std::move(metric_exporter), metricReaderOptions());
 
     // Create MeterProvider with proper API for v1.21.0
     auto view_registry = std::make_unique<metrics_sdk::ViewRegistry>();
@@ -946,6 +946,12 @@ ObservabilityManager::createChildOperationSpan(const std::string &operationName,
         return std::make_shared<OperationSpan>(span);
     }
 
+    if (parentSpan->traceWeight_ > 1) {
+        // A dropped trace still needs an error-capable wrapper. Returning nullptr
+        // here would make the next generation start a brand-new root.
+        return createSamplingSpan(operationName, parentSpan, 1.0);
+    }
+
     // Check if parent span has a null underlying span (e.g., from SamplingSpan with shouldExport=false)
     auto parentSpanPtr = parentSpan->getSpan();
     if (!parentSpanPtr) {
@@ -1134,7 +1140,7 @@ void RequestSpan::recordException(const std::exception &ex) {
     }
 }
 
-// OperationSpan implementation (unchanged from your original)
+// OperationSpan implementation
 OperationSpan::OperationSpan(opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> span)
     : span_(span), statusSet_(false) {
     context_ = opentelemetry::context::RuntimeContext::GetCurrent();
@@ -1150,13 +1156,18 @@ void OperationSpan::end() {
         setSuccess();
     }
     if (span_) {
+        // OTLP appends duplicate keys. Write the final weight exactly once,
+        // after we know whether this operation was forced out by a failure.
+        if (traceWeight_ > 1) {
+            span_->SetAttribute("SampleRate", forcedExport_ ? int64_t{1} : traceWeight_);
+        }
         span_->End();
     }
     ended_ = true;
 }
 
 void OperationSpan::setSuccess() {
-    if (span_) {
+    if (span_ && !statusSet_) {
         span_->SetStatus(trace_api::StatusCode::kOk);
         statusSet_ = true;
     }
@@ -1203,10 +1214,7 @@ void OperationSpan::setAttribute(const std::string &key, int64_t value) {
         span_->SetAttribute(key, value);
 }
 
-void OperationSpan::setAttribute(const std::string &key, int value) {
-    if (span_)
-        span_->SetAttribute(key, value);
-}
+void OperationSpan::setAttribute(const std::string &key, int value) { setAttribute(key, static_cast<int64_t>(value)); }
 
 void OperationSpan::setAttribute(const std::string &key, double value) {
     if (span_)
@@ -1214,18 +1222,15 @@ void OperationSpan::setAttribute(const std::string &key, double value) {
 }
 
 void OperationSpan::setAttribute(const std::string &key, uint8_t value) {
-    if (span_)
-        span_->SetAttribute(key, value);
+    setAttribute(key, static_cast<int64_t>(value));
 }
 
 void OperationSpan::setAttribute(const std::string &key, uint16_t value) {
-    if (span_)
-        span_->SetAttribute(key, value);
+    setAttribute(key, static_cast<int64_t>(value));
 }
 
 void OperationSpan::setAttribute(const std::string &key, uint32_t value) {
-    if (span_)
-        span_->SetAttribute(key, value);
+    setAttribute(key, static_cast<int64_t>(value));
 }
 void OperationSpan::setAttribute(const std::string &key, framenum_t value) {
     if (span_)
@@ -1246,6 +1251,28 @@ void OperationSpan::recordException(const std::exception &ex) {
 }
 
 // ====================== SamplingSpan Implementation ======================
+
+std::shared_ptr<OperationSpan> ObservabilityManager::createSampledTrace(const std::string &operationName,
+                                                                        uint32_t oneIn) {
+    if (oneIn <= 1) {
+        return createOperationSpan(operationName);
+    }
+    auto root = createSamplingSpan(operationName, 1.0 / oneIn);
+    if (root) {
+        root->inheritSampling(oneIn);
+    }
+    return root;
+}
+
+void SamplingSpan::inheritSampling(int64_t weight) {
+    traceWeight_ = weight;
+    traceSelected_ = shouldExport_;
+    if (!span_) {
+        auto &options = deferredStart_.emplace();
+        options.start_system_time = std::chrono::system_clock::now();
+        options.start_steady_time = std::chrono::steady_clock::now();
+    }
+}
 
 std::shared_ptr<SamplingSpan> ObservabilityManager::createSamplingSpan(const std::string &operationName,
                                                                        double samplingRate) {
@@ -1318,15 +1345,16 @@ std::shared_ptr<SamplingSpan> ObservabilityManager::createSamplingSpan(const std
         }
     }
 
-    bool shouldSample = distribution(rng) < samplingRate;
+    const bool shouldSample =
+        (!parentSpan || parentSpan->traceSelected_) && (samplingRate >= 1.0 || distribution(rng) < samplingRate);
 
     if (!tracer_) {
         critical("🚨 TRACER IS NULL! Cannot create sampling span for: {}", operationName);
         return nullptr;
     }
 
+    opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> span;
     if (shouldSample) {
-        opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> span;
 
         if (parentSpan) {
             auto *parentSpanPtr = parentSpan->getSpan();
@@ -1354,12 +1382,22 @@ std::shared_ptr<SamplingSpan> ObservabilityManager::createSamplingSpan(const std
             critical("🚨 FAILED TO CREATE SAMPLING SPAN! Tracer returned null span for: {}", operationName);
             return nullptr;
         }
-
-        return std::make_shared<SamplingSpan>(span, samplingRate, true, tracer_, operationName);
     }
 
-    opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> nullSpan;
-    return std::make_shared<SamplingSpan>(nullSpan, samplingRate, false, tracer_, operationName);
+    auto child = std::make_shared<SamplingSpan>(span, samplingRate, shouldSample, tracer_, operationName);
+    if (parentSpan && parentSpan->traceWeight_ > 1) {
+        // The per-frame runner has an additional, independent sampling probability.
+        auto weight = parentSpan->traceWeight_;
+        if (shouldSample && samplingRate > 0 && samplingRate < 1) {
+            weight = std::llround(weight / samplingRate);
+        }
+        child->inheritSampling(weight);
+        if (!shouldSample && parentSpan->traceSelected_ && parentSpan->getSpan()) {
+            // A normally skipped runner may fail later in a retained session.
+            child->deferredStart_->parent = parentSpan->getSpan()->GetContext();
+        }
+    }
+    return child;
 }
 
 SamplingSpan::SamplingSpan(opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> span, double samplingRate,
@@ -1390,29 +1428,13 @@ SamplingSpan::SamplingSpan(opentelemetry::nostd::shared_ptr<opentelemetry::trace
 }
 
 SamplingSpan::~SamplingSpan() {
-    if (span_ && !statusSet_) {
-        setSuccess();
+    if (span_ && shouldExport_ && !ended_) {
+        span_->SetAttribute("sampling.exported", true);
     }
-
-    if (span_) {
-        if (shouldExport_) {
-            // This span will be exported normally
-            span_->SetAttribute("sampling.exported", true);
-            span_->End();
-        } else {
-            // Suppress this span by NOT calling End() - this prevents export
-            // The span will be dropped without being sent to the telemetry backend
-        }
-    }
+    // OperationSpan owns End(), including explicit early completion.
 }
 
-void SamplingSpan::setSuccess() {
-    if (span_) {
-        span_->SetStatus(trace_api::StatusCode::kOk);
-        statusSet_ = true;
-    }
-    // Note: Success doesn't change shouldExport_ - it was determined at construction
-}
+void SamplingSpan::setSuccess() { OperationSpan::setSuccess(); }
 
 void SamplingSpan::setError(const std::string &errorMessage) {
     reifySpan("error");
@@ -1480,10 +1502,11 @@ void SamplingSpan::setAttribute(const std::string &key, framenum_t value) {
 }
 
 void SamplingSpan::reifySpan(const char *reason) {
+    forcedExport_ = true;
     if (span_ || !tracer_) {
         return;
     }
-    span_ = tracer_->StartSpan(operationName_);
+    span_ = deferredStart_ ? tracer_->StartSpan(operationName_, *deferredStart_) : tracer_->StartSpan(operationName_);
     if (!span_) {
         return;
     }
